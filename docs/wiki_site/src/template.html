@@ -53,7 +53,8 @@
         <span>目录</span>
       </button>
       <nav class="tabs" id="tabs">
-        <button class="tab is-on" data-tab="overview">全景 · 架构</button>
+        <button class="tab is-on" data-tab="overview">全景</button>
+        <button class="tab" data-tab="arch">架构</button>
         <button class="tab" data-tab="seq">时序</button>
         <button class="tab" data-tab="cls">类图</button>
         <button class="tab" data-tab="flow">流程</button>
@@ -66,14 +67,6 @@
     </div>
 
     <div class="view is-on" id="view-overview">
-      <div class="panel">
-        <div class="panel-hd">
-          <h2>进程与模块边界</h2>
-          <span class="hint" id="hint-arch">实线=同步调用 · 虚线=oneway / Binder 单程</span>
-          <div class="panel-tools"></div>
-        </div>
-        <div class="diagram-wrap" id="diagram-arch" tabindex="0" aria-label="架构图（可缩放拖拽）"></div>
-      </div>
       <div class="grid-2">
         <div class="step-card" id="step-card"></div>
         <div class="panel">
@@ -91,8 +84,17 @@
       </div>
     </div>
 
-    
-    
+    <div class="view" id="view-arch">
+      <div class="panel">
+        <div class="panel-hd">
+          <h2>进程与模块边界</h2>
+          <span class="hint" id="hint-arch">实线=同步调用 · 虚线=oneway / Binder 单程</span>
+          <div class="panel-tools"></div>
+        </div>
+        <div class="diagram-wrap" id="diagram-arch" tabindex="0" aria-label="架构图（可缩放拖拽）"></div>
+      </div>
+    </div>
+
     <div class="view" id="view-seq">
       <div class="panel">
         <div class="panel-hd"><h2>跨进程时序</h2><span class="hint" id="hint-seq">点击任意消息 → 跳到对应步骤</span><div class="panel-tools"></div></div>

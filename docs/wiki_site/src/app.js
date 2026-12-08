@@ -198,10 +198,16 @@ function renderStepCard() {
   if (j) j.addEventListener('click', () => { setTab('code'); selectP0(s.p0); });
 }
 
+/* ------------------------------ 架构图（独立标签页） */
+function renderArch() {
+  const box = $('#diagram-arch');
+  if (!box) return;
+  box.innerHTML = P.diagrams.arch;
+  initZoomPan('#diagram-arch');
+}
+
 /* ------------------------------ overview */
 function renderOverview() {
-  $('#diagram-arch').innerHTML = P.diagrams.arch;
-  initZoomPan('#diagram-arch');
   const lp = P.learningPath || [];
   const box = $('#learning-path');
   if (box && lp.length) {
@@ -252,6 +258,8 @@ function renderDeep() {
   $('#deep-next').disabled = idx >= P.steps.length - 1;
 
   const body = $('#deep-body');
+  // 正文卡片现在是独立滚动区：换一步时回到顶部（原先依赖整页滚动复位）
+  if (body) body.scrollTop = 0;
   if (!d) {
     body.innerHTML = `<div class="kicker">第 ${s.num} 步 · ${esc(s.phase)}</div>` +
       `<h1>${esc(s.title)}</h1><p class="tldr">${esc(s.brief)}</p>` +
@@ -999,7 +1007,9 @@ function selectStep(id, opts = {}) {
 }
 
 // 整块滚动的视图：面板不被 flex 压扁，视图自身吃掉剩余高度并滚动
-const SCROLL_VIEWS = new Set(['deep', 'risk']);
+// 整块滚动的视图：只有「降级与坑」（单一长表格）。
+// 精读改为视图内固定、正文卡片自身滚动（见 app.css #view-deep 规则）。
+const SCROLL_VIEWS = new Set(['risk']);
 
 function setTab(name) {
   state.tab = name;
@@ -1022,6 +1032,7 @@ function boot() {
   renderRail();
   renderChunks();
   renderOverview();
+  renderArch();
   renderDiagrams();
   renderRisk();
   renderInventory();
@@ -1044,9 +1055,11 @@ function boot() {
   $('#code-search').addEventListener('input', applyFilters);
   $('#only-notes').addEventListener('change', applyFilters);
 
-  const hash = (location.hash || '').replace('#', '');
+  let hash = (location.hash || '').replace('#', '');
   // 与标签栏顺序保持一致：先把整体与拓扑看完，再看清单与文件，最后进精读与逐行
-  const TABS = ['overview', 'seq', 'cls', 'flow', 'files', 'methods', 'deep', 'code', 'risk'];
+  const TABS = ['overview', 'arch', 'seq', 'cls', 'flow', 'files', 'methods', 'deep', 'code', 'risk'];
+  // 旧链接兼容：架构图原先挂在 panorama 页里
+  if (hash === 'overview-arch') hash = 'arch';
   if (TABS.includes(hash)) {
     setTab(hash);
     selectStep(P.steps[0].id, { silent: true, scrollRail: false });

@@ -41,7 +41,8 @@ body {
 .hdr {
   position: relative; z-index: 2;
   display: flex; align-items: center; justify-content: space-between; gap: 16px;
-  padding: 5px 20px 6px; min-height: 40px;
+  /* 固定高度：内容在 40~40.7px 间取整会让整页产生亚像素抖动，导致切标签时顶部与视图高度跳动 */
+  padding: 5px 20px 6px; height: 40px; min-height: 40px; flex: none; box-sizing: border-box;
   border-bottom: 1px solid var(--line);
   backdrop-filter: blur(6px);
 }
@@ -93,38 +94,42 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; ove
 }
 .rail::-webkit-scrollbar, .code-wrap::-webkit-scrollbar { width: 8px; height: 8px; }
 .rail::-webkit-scrollbar-thumb, .code-wrap::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 8px; }
-.phase { margin: 16px 0 6px; font: 10.5px/1.5 var(--mono); letter-spacing: 0.04em; color: var(--tx-3); }
+.phase { margin: 11px 0 4px; font: 10.5px/1.4 var(--mono); letter-spacing: 0.04em; color: var(--tx-3); }
 .phase span { letter-spacing: 0; opacity: .7; }
 .phase:first-child { margin-top: 2px; }
 .step {
-  position: relative; display: grid; grid-template-columns: 26px 1fr; gap: 9px;
-  padding: 8px 10px 8px 8px; margin: 2px 0; border-radius: 8px; cursor: pointer;
+  position: relative; display: grid; grid-template-columns: 24px 1fr; gap: 8px;
+  padding: 4px 9px 4px 8px; margin: 1px 0; border-radius: 7px; cursor: pointer;
   border: 1px solid transparent; transition: background 0.15s, border-color 0.15s;
 }
 .step:hover { background: rgba(255,255,255,0.035); }
 .step.is-on { background: rgba(255,255,255,0.055); border-color: var(--line-2); }
-.step .n { font: 600 11px/1.5 var(--mono); color: var(--tx-3); text-align: right; padding-top: 2px; }
-.step .t { font-size: 12.5px; line-height: 1.45; color: var(--tx-2); }
+.step .n { font: 600 10.5px/1.35 var(--mono); color: var(--tx-3); text-align: right; padding-top: 1px; }
+.step .t { font-size: 12.5px; line-height: 1.35; color: var(--tx-2); }
 .step.is-on .t { color: var(--tx); }
-.step .lane-dot { position: absolute; left: 0; top: 12px; width: 3px; height: 16px; border-radius: 2px; opacity: 0.85; }
+.step .lane-dot { position: absolute; left: 0; top: 7px; width: 3px; height: 14px; border-radius: 2px; opacity: 0.85; }
 .step .p0tag { display: inline-block; margin-left: 6px; padding: 0 5px; font: 10px/16px var(--mono); border-radius: 4px;
   color: var(--wms); border: 1px solid rgba(255,180,84,0.35); background: rgba(255,180,84,0.08); }
 
 /* ---------------- stage ---------------- */
-.stage { padding: 14px 34px 6px 26px; min-width: 0; min-height: 0;
+.stage { padding: 10px 34px 6px 26px; min-width: 0; min-height: 0;
   display: flex; flex-direction: column; overflow: hidden; }
-.stage-top { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
-.tabs { flex: 1 1 auto; min-width: 0; display: flex; gap: 4px; border-bottom: 1px solid var(--line);
+/* 顶部条高度固定：切换标签时字重/下划线变化不会带来亚像素高度抖动 */
+.stage-top { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; height: 33px; flex: none; }
+.tabs { flex: 1 1 auto; min-width: 0; height: 100%; display: flex; align-items: stretch; gap: 4px;
+  border-bottom: 1px solid var(--line);
   flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 .tabs::-webkit-scrollbar { display: none; }
 .tab { flex: none; white-space: nowrap; }
+/* 标签栏压缩：一行标签只占 ~30px，把高度让给正文 */
 .tab {
   appearance: none; border: 0; background: transparent; color: var(--tx-3);
-  font: 500 13px/1 inherit; padding: 12px 14px; cursor: pointer; position: relative;
+  font: 500 12.5px/1 inherit; padding: 0 10px; cursor: pointer; position: relative;
+  display: inline-flex; align-items: center; height: 100%;
 }
 .tab:hover { color: var(--tx-2); }
 .tab.is-on { color: var(--tx); }
-.tab.is-on::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; background: var(--wms); border-radius: 2px; }
+.tab.is-on::after { content: ""; position: absolute; left: 8px; right: 8px; bottom: -1px; height: 2px; background: var(--wms); border-radius: 2px; }
 /* 视图撑满 stage 剩余高度：内部滚动区靠 flex:1 + min-height:0 吃掉剩余空间 */
 .view { display: none; }
 /* 子项按 flex-basis 0 分配，避免内容固有高度把剩余高度挤成 0（窄屏时尤其明显） */
@@ -138,16 +143,19 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; ove
 /* 全景视图：阶段卡片固定在顶部，架构图占固定高度，下面的「P0 函数 / 一句话 / 学习路径」整体滚动 */
 #view-overview { overflow-y: auto; overscroll-behavior: contain; }
 #view-overview > .step-card { flex: none; }
+/* 架构图独立成页（标签「架构」）：面板占满剩余高度，画布铺满边缘，底部只留一点边距。
+   窗口太矮时（原图 560px 高放不下）允许纵向滚动，而不是把图裁掉。 */
+#view-arch { overflow-y: auto; overscroll-behavior: contain; }
+#view-arch > .panel { margin-bottom: 0; flex: 0 0 auto; min-height: 100%; }
+#view-arch > .panel > #diagram-arch { flex: 1 1 auto; min-height: 540px; }
 /* 架构图面板给固定高度（标题栏 + 画布），画布吃满面板剩余高度 */
 /* 架构图要「高度方向显示整体」：面板高度按窗口高度尽量给足（最高 88vh），
    保证常见的 1320×560 / 1240×560 图在 100% 下能整幅看到高度方向；放不下时可滚动/拖拽 */
-#view-overview > .panel { flex: 0 0 auto; height: clamp(420px, 84vh, 900px); }
-#view-overview > .panel > #diagram-arch { flex: 1 1 auto; min-height: 0; }
-#view-overview > .grid-2 { flex: 0 0 auto; padding-bottom: 4px; margin-top: 16px; }
+#view-overview > .grid-2 { flex: 0 0 auto; padding-bottom: 4px; }
 /* 步骤卡现在是架构图下面的第一块：在网格里占满一整行，其余三块仍按两列排 */
 #view-overview .grid-2 > .step-card { grid-column: 1 / -1; margin-bottom: 0; }
-/* 卡片与下面两块之间再空一些，避免贴在一起（网格行距 16px 之外再加 12px） */
-#view-overview .grid-2 > .step-card + .panel { margin-top: 12px; }
+/* 步骤卡与下面两块之间的行距统一由网格 gap 提供（不要给单个面板加 margin，否则同排两块会错位） */
+#view-overview .grid-2 { row-gap: 28px; }
 
 /* 平铺式视图（精读 / 代码逐行）本身滚动，卡片不会被 flex 压扁 */
 .view.is-on.view-scroll { display: block; flex: 1 1 auto; overflow: auto; overscroll-behavior: contain; }
@@ -162,7 +170,8 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; ove
 .panel-tools .zoom-ui { position: static; backdrop-filter: none; }
 .panel-hd h2 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: 0.01em; }
 .hint { font-size: 11.5px; color: var(--tx-3); }
-.grid-2 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 16px; }
+/* 两列面板各自按内容高度排布，顶部对齐（默认 stretch 会把较短的那个拉高/错位） */
+.grid-2 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 16px; align-items: start; }
 .diagram-wrap { padding: 12px 16px 18px; overflow: auto; }
 
 /* 图缩放/拖拽容器：盖住原有 padding，控件浮在右上角 */
@@ -688,6 +697,24 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; ove
 
 /* 精读：进度条固定，正文与术语表随 .view-scroll 一起滚 */
 #view-deep .deep-side { top: 0; }
+
+/* 精读：外层视图不滚动；场景条与工具条固定，正文卡片吃掉剩余高度并内部滚动，
+   卡片底边落在 stage 底部（即屏幕底部上方一点）。右侧术语表同样在卡片范围内滚动。 */
+#view-deep.is-on { overflow: hidden; }
+#view-deep > .scenario, #view-deep > .deep-bar { flex: 0 0 auto; }
+#view-deep > .deep-bar { margin-bottom: 10px; }
+#view-deep > .deep-wrap { flex: 1 1 auto; min-height: 0; align-items: stretch; grid-template-rows: minmax(0, 1fr); }
+#view-deep .deep-body { height: 100%; overflow-y: auto; overscroll-behavior: contain; min-height: 0; }
+#view-deep .deep-side { height: 100%; max-height: none; overflow-y: auto; overscroll-behavior: contain; }
+@media (max-width: 1180px) {
+  /* 窄屏：正文卡片独占整块剩余高度；术语表改成右下角的可滚动浮层，不参与布局 */
+  #view-deep > .deep-wrap { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr); position: relative; }
+  #view-deep .deep-side {
+    position: absolute; right: 10px; bottom: 10px; width: 240px; height: 150px;
+    margin: 0; z-index: 4; box-shadow: 0 10px 24px rgba(0,0,0,.35);
+    backdrop-filter: blur(6px); background: var(--panel-solid, var(--panel));
+  }
+}
 
 /* 轻微滚动条样式（内部滚动区） */
 .stage ::-webkit-scrollbar { width: 8px; height: 8px; }
