@@ -697,20 +697,27 @@ def svg_arch_grid(g):
                  '<path d="M0,0 L9,4.5 L0,9 z" fill="#8b98a5"/></marker>'
                  '<marker id="d2" markerWidth="9" markerHeight="9" refX="8" refY="4.5" orient="auto">'
                  '<path d="M0,0 L9,4.5 L0,9 z" fill="#c792ea"/></marker></defs>')
+    # 行背景的横向范围：从左侧留白开始，一直铺满到右侧留白。
+    # 原来是 left-128 起、W-left-10 宽，右侧会空出一大截（列头却铺到 W-left+10），
+    # 看起来像"每行背景没到头"。两边统一用同一组留白；
+    # 右侧再留 10 给 colhd 的描边，避免行背景比列头多出去一截、顶到容器边上。
+    band_x = 26
+    band_w = W - band_x - 34
     for r in rows:
         yy = row_y[r['id']]
         parts.append('<rect class="rowband" x="%d" y="%d" width="%d" height="%d" rx="10"/>'
-                     % (left - 128, yy + 6, W - left - 10, row_h[r['id']] - 12))
-        parts.append('<text class="rn" x="18" y="%d">%s</text>' % (yy + 34, esc(r['label'])))
+                     % (band_x, yy + 6, band_w, row_h[r['id']] - 12))
+        parts.append('<text class="rn" x="28" y="%d">%s</text>' % (yy + 34, esc(r['label'])))
         for j, line in enumerate(wrap(r.get('note', ''), 15)[:3]):
-            parts.append('<text class="rnote" x="18" y="%d">%s</text>' % (yy + 54 + j * 14, esc(line)))
+            parts.append('<text class="rnote" x="28" y="%d">%s</text>' % (yy + 54 + j * 14, esc(line)))
     for j, c in enumerate(cols):
         x = left + j * col_w
         parts.append('<rect class="colhd" x="%.0f" y="52" width="%.0f" height="34" rx="8" stroke="%s"/>'
                      % (x + 10, col_w - 20, c['color']))
         parts.append('<text class="colt" x="%.0f" y="75" text-anchor="middle" fill="%s">%s</text>'
                      % (x + col_w / 2, c['color'], esc(c['label'])))
-        parts.append('<line class="colseam" x1="%.0f" y1="92" x2="%.0f" y2="%d"/>' % (x, x, H - 40))
+        # 竖线只在首尾列画外侧边界，避免贴着行背景边缘显得被切
+        parts.append('<line class="colseam" x1="%.0f" y1="92" x2="%.0f" y2="%d"/>' % (x, x, H - 50))
     pos = {}
     for n in g['nodes']:
         ci = next(i for i, c in enumerate(cols) if c['id'] == n['col'])
@@ -761,7 +768,7 @@ def svg_arch_grid(g):
                          % (lx, ly + 13, esc(e['data'])))
     ly = H - 26
     parts.append('<g class="legend">')
-    lx = left - 128
+    lx = band_x
     for txt, color, dash in (('同步调用', '#8b98a5', '5 4'), ('oneway / Binder', '#c792ea', '6 5'),
                              ('fence 等待', '#33d6c0', '2 4')):
         parts.append('<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="%s" stroke-dasharray="%s"/>'
@@ -989,8 +996,6 @@ def main():
         'scenario': topic.get('scenario', {}),
         'learningPath': topic.get('learningPath', []),
         'fileTree': file_tree,
-        'detail': {'arch': bool(topic.get('archGrid')), 'seq': bool(topic.get('seqDetail')),
-                   'flow': bool(topic.get('flowDetail'))},
         'fileStats': file_stats,
         'branchTables': topic.get('branchTables', []),
         'pitfalls': topic['pitfalls'],
@@ -999,6 +1004,14 @@ def main():
             'seq': svg_seq_detail(topic['seqDetail'], steps_by_id) if topic.get('seqDetail') else svg_seq(topic, steps_by_id),
             'cls': svg_class(topic),
             'flow': svg_flow_regions(topic['flowDetail']) if topic.get('flowDetail') else svg_flow(topic['flow']),
+        },
+        # 版式一致性：三张图只要有一张退回了旧版渲染器，页面就和新建主题不一样
+        'detail': {
+            'arch': bool(topic.get('archGrid')),
+            'seq': bool(topic.get('seqDetail')),
+            'flow': bool(topic.get('flowDetail')),
+            'legacy': [k for k, key in (('架构', 'archGrid'), ('时序', 'seqDetail'), ('流程', 'flowDetail'))
+                       if not topic.get(key)],
         },
         'stats': {
             'steps': len(topic['steps']),
@@ -1035,6 +1048,14 @@ def main():
         f.write(doc)
 
     print('built %s  (%.0f KB)' % (os.path.relpath(out, ROOT), os.path.getsize(out) / 1024))
+    legacy = payload['detail'].get('legacy') or []
+    if legacy:
+        # 这两条路径产出的版式不同：旧版是绝对坐标手摆图，新版是网格/分区图。
+        # 不静默处理 —— 想和新建主题页面一致，就把老数据转成新版三键。
+        print('layout: %s 仍用旧版渲染器（新版 archGrid/seqDetail/flowDetail 缺失）；'
+              '新建主题请用 docs/wiki_site/new_topic.py' % '、'.join(legacy))
+    else:
+        print('layout: 新版三图（archGrid / seqDetail / flowDetail）')
     print('stats: steps=%d p0=%d annotated=%d loc=%d avg_cov=%.1f%%'
           % (payload['stats']['steps'], payload['stats']['p0'], payload['stats']['annotated'],
              payload['stats']['loc'], payload['stats']['coverage']))

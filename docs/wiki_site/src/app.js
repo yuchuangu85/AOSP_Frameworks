@@ -367,25 +367,110 @@ function renderChips() {
   });
 }
 
+/* ------------------------------ 代码逐行：按「段」组织解释
+   逐行注释是行级的，直接铺在右侧会变成零碎纸条。这里把相邻、同类型（注释 kind 相同）的连续行
+   归成一个段，段的解释由「段首行的语义」+「段内到底做了什么」拼成，右侧每段只出现一次说明。
+   段的切分依据：空行、注释行、控制流边界、注释 kind 变化。 */
+const CTRL_RE = /^\s*(?:\}|\{|if\b|else\b|for\b|while\b|switch\b|case\b|break\b|continue\b|return\b|try\b|catch\b|finally\b|\/\/)/;
+
+function splitSegments(p0) {
+  const segs = [];
+  let cur = null;
+  const flush = () => { if (cur) { segs.push(cur); cur = null; } };
+  p0.code.forEach((line, i) => {
+    const ln = p0.start + i;
+    const note = p0.notes[String(ln)];
+    const raw = line.trim();
+    const kind = note ? note.kind : null;
+    const breaks = !raw || /^[{}]$/.test(raw) || (cur && (kind !== cur.kind || CTRL_RE.test(line) ||
+      (note && cur.noteCount >= 4) || (!note && cur.noteCount >= 3)));
+    if (breaks) flush();
+    if (!cur) cur = { kind: null, notes: [], lines: [], start: ln, end: ln, first: raw, noteCount: 0 };
+    cur.end = ln;
+    cur.lines.push(line);
+    if (note) { cur.notes.push(note.text); cur.noteKind = note.kind; if (!cur.kind) cur.kind = note.kind; }
+    cur.noteCount = cur.notes.length;
+  });
+  flush();
+  // 只保留「有实质内容」的段：去掉纯占位（空行/续行）、以及没有任何可读说明的段
+  return segs
+    .map(g => { g.text = segmentText(g); return g; })
+    .filter(g => g.text);
+}
+
+function segmentLabel(seg, idx, total) {
+  const k = seg.kind || 'note';
+  return `${KIND_LABEL[k] || '说明'} · ${seg.start}${seg.end > seg.start ? '–' + seg.end : ''}`;
+}
+
+// 行内格式：注释里的 **粗体** 与 `代码` 在段里需要真正渲染出来
+function fmtInline(text) {
+  return esc(String(text || ''))
+    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+}
+
+// 噪声注释：纯占位的行级说明，不该单独成段
+const NOISE_RE = /^(?:续行|空行|关闭判断|方法结束|函数开始|说明性注释|前置说明|注释续行|结构行|日志续行|.*续行)[^。；;]*[。；;]?$/;
+
+function isNoise(text) { return NOISE_RE.test(String(text || '').trim()); }
+
+// 把若干条行级注释压成一段话：去掉重复前缀与占位说明，保留动作与因果
+function segmentText(seg) {
+  const cleaned = seg.notes
+    .map(t => String(t).replace(/^\*\*?(.+?)\*\*?\s*[:：]\s*/, '$1：').trim())
+    .filter(t => t && !isNoise(t));
+  const uniq = [];
+  cleaned.forEach(t => { if (!uniq.includes(t)) uniq.push(t); });
+  if (!uniq.length) return '';
+  if (uniq.length === 1) return uniq[0];
+  return uniq[0] + ' ' + uniq.slice(1).join(' ');
+}
+
 function renderCode() {
   const p0 = P.p0.find(p => p.id === state.p0) || P.p0[0];
   if (!p0) return;
   state.p0 = p0.id;
   document.querySelectorAll('.chip').forEach(c => c.classList.toggle('is-on', c.dataset.p0 === p0.id));
 
+  const segs = splitSegments(p0);
+  const segByLine = {};
+  segs.forEach((g, i) => { g.idx = i; for (let ln = g.start; ln <= g.end; ln++) segByLine[ln] = g; });
+
   const wrap = $('#code-wrap');
   const rows = [];
   rows.push(`<div class="code">`);
+  if (segs.length) {
+    rows.push('<div class="seg-summary">');
+    rows.push(`<div class="seg-hd">这个函数分 ${segs.length} 段 · 右侧按段解释</div>`);
+    rows.push('<ol class="seg-list">');
+    segs.forEach((g, i) => {
+      rows.push(`<li><span class="seg-no">${i + 1}</span>` +
+        `<span class="seg-rg">${segmentLabel(g, i, segs.length)}</span>` +
+        `<span class="seg-tx">${fmtInline(g.text)}</span></li>`);
+    });
+    rows.push('</ol></div>');
+  }
   p0.code.forEach((line, i) => {
     const ln = p0.start + i;
     const note = p0.notes[String(ln)];
+    const seg = segByLine[ln];
+    const isSegStart = seg && seg.start === ln;
     const k = note ? (KIND[note.kind] || KIND.note) : '';
-    const cls = ['crow', note ? 'has-note' : ''].join(' ');
+    const cls = ['crow', note ? 'has-note' : '', isSegStart ? 'seg-first' : ''].join(' ');
+    // 段首行：右侧给出整段解释；段内其余行：右侧留空（同段共用上面的解释）
+    let la = '';
+    if (isSegStart) {
+      la = `<span class="seg-badge" style="border-color:${k}"><b>${seg.idx + 1}</b>${esc(KIND_LABEL[seg.kind] || '说明')}</span>` +
+           `<span class="seg-lead">${fmtInline(seg.text)}</span>`;
+    } else if (note && !seg) {
+      la = `<span class="k" style="background:${k}"></span>${esc(note.text)}`;
+    }
     rows.push(
-      `<div class="${cls}" data-line="${ln}">` +
+      `<div class="${cls}" data-line="${ln}" data-seg="${seg ? seg.idx : ''}">` +
       `<span class="ln">${ln}</span>` +
       `<span class="lc">${highlight(line) || '&nbsp;'}</span>` +
-      `<span class="la">${note ? `<span class="k" style="background:${k}"></span>${esc(note.text)}` : ''}</span>` +
+      `<span class="la">${la}</span>` +
       `</div>`);
   });
   rows.push('</div>');
@@ -393,17 +478,22 @@ function renderCode() {
 
   const stats = p0.stats;
   const hint = $('#code-step-hint');
-  if (state.step) {
-    const s = P.steps.find(x => x.id === state.step);
-    hint.classList.add('is-on');
-    hint.innerHTML = `<b>${s.num}</b> ${esc(s.title)} · ${esc(p0.symbol)}` +
-      `　<span class="hint">${p0.start}–${p0.end} 行 · 注释 ${stats.annotated}/${stats.nontrivial}` +
-      `（${stats.missing ? '缺失' : stats.coverage + '%'}）</span>`;
-  } else {
-    hint.classList.add('is-on');
-    hint.innerHTML = `<b>${esc(p0.symbol)}</b> · ${esc(p0.why)}` +
-      `　<span class="hint">${p0.start}–${p0.end} 行 · 覆盖 ${stats.missing ? '缺失' : stats.coverage + '%'}</span>`;
-  }
+  // 函数概览：先讲清「这个函数干什么」，再按段读下面的代码
+  const p0Card = (P.cards || []).find(c => p0.symbol && (c.fn || '').includes(p0.symbol.replace(/^\w+::/, '')));
+  const segN = segs.length;
+  hint.classList.add('is-on');
+  hint.innerHTML =
+    `<div class="p0-overview">` +
+    `<div class="p0-ov-hd"><b>${esc(p0.symbol)}</b>` +
+    `<span class="p0-ov-meta">${esc(p0.file.split('/').slice(-1)[0])}:${p0.start}–${p0.end} · ` +
+    `${segN} 段 · 注释 ${stats.annotated}/${stats.nontrivial}（${stats.missing ? '缺失' : stats.coverage + '%'}）</span></div>` +
+    `<p class="p0-ov-why">${esc(p0.why || '')}</p>` +
+    (p0Card ? `<div class="p0-ov-row"><span class="k">线程</span>${esc(p0Card.thread || '—')}` +
+              `<span class="k">锁</span>${esc(p0Card.lock || '—')}</div>` +
+              `<div class="p0-ov-row"><span class="k">风险</span>${esc(p0Card.risk || '—')}</div>` : '') +
+    (state.step ? `<div class="p0-ov-row p0-ov-step"><span class="k">当前步骤</span>` +
+      `${P.steps.find(x => x.id === state.step)?.num || ''} · ${esc(P.steps.find(x => x.id === state.step)?.title || '')}</div>` : '') +
+    `</div>`;
   applyFilters();
 }
 
@@ -437,13 +527,13 @@ function renderDiagramHints() {
   const set = (id, txt) => { const n = $('#' + id); if (n && txt) n.textContent = txt; };
   set('hint-arch', (d.arch
     ? '按行从上到下 = 时间推进；每列 = 谁在干活；箭头灰字 = 数据形态'
-    : '实线=同步调用 · 虚线=oneway / Binder 单程') + '；Ctrl+滚轮缩放 / 滚轮滚动 / 按住拖拽平移');
+    : '实线=同步调用 · 虚线=oneway / Binder 单程') + '；滚轮 / 双指滑动看图 · Ctrl+滚轮缩放');
   set('hint-seq', (d.seq
     ? '横轴 = 参与者，纵轴 = 时间；灰字 = 数据；红块 = 阻塞；点消息跳步骤'
-    : '点击任意消息 → 跳到对应步骤') + '；Ctrl+滚轮缩放 / 滚轮滚动 / 按住拖拽平移');
+    : '点击任意消息 → 跳到对应步骤') + '；滚轮 / 双指滑动看图 · Ctrl+滚轮缩放');
   set('hint-flow', (d.flow
     ? 'A 判定 / B 入队 / C 合成；侧边通道是重试回路'
-    : '含无 player / 异常两条降级路径') + '；Ctrl+滚轮缩放 / 滚轮滚动 / 按住拖拽平移');
+    : '含无 player / 异常两条降级路径') + '；滚轮 / 双指滑动看图 · Ctrl+滚轮缩放');
 }
 
 function renderDiagrams() {
@@ -454,24 +544,28 @@ function renderDiagrams() {
   document.querySelectorAll('#diagram-seq .msg').forEach(g => {
     g.addEventListener('click', () => selectStep(g.dataset.step));
   });
-  // 四张图统一支持缩放与拖拽（架构图在 renderOverview 里填充，这里一并接上）
+  // 四张图统一支持缩放与滚动平移（架构图在 renderArch 里填充，这里一并接上）
   ['#diagram-arch', '#diagram-seq', '#diagram-cls', '#diagram-flow'].forEach(initZoomPan);
 }
 
 
 
-/* ------------------------------ zoom / pan for diagrams */
+/* ------------------------------ zoom / scroll for diagrams
+   四张图（架构 / 时序 / 类 / 流程）的平移方式统一为「原生滚动」：
+     · 滚轮 / 触控板双指 → 浏览器原生滚动（横竖都行，不会把页面一起带偏）
+     · 触屏单指、触控板单指轻点拖动 → 浏览器原生滚动（touch-action: pan-x pan-y）
+     · 鼠标按住左键拖动 → 只改 scrollLeft/scrollTop，不改 transform、不改布局
+   缩放仍然靠改 SVG 布局尺寸（不是 CSS scale），所以放大后文字与线宽依旧按矢量重新栅格化。
+   滚动位置是容器的真实状态：切标签回来、窗口 resize、点「适应」都不会丢。 */
 const ZOOM_MIN = 0.2, ZOOM_MAX = 6;      // 手动缩放的下限；「适应」按需用到 FIT_MIN
 const FIT_MIN = 0.1;
 const zoomers = [];
 
-// 切标签 / 收起目录 / 窗口尺寸变化后：所有图回到默认 100% 并从左上角看起
-// （用户手动缩放过的状态在切换视图时本来就该重置；滚动查看由容器自身负责）。
+// 切标签 / 收起目录 / 窗口尺寸变化后：仍处于默认状态的图重新贴合容器
+// （用户手动缩放过的保持原样；手动缩放后，滚动位置也由容器自己记着）。
 function relayoutDiagrams() {
   // 等布局落定再量：宏任务 → 帧 → 下一帧，再补一次（面板/滚动条常常要到第二帧才稳定）。
-  // 只重贴合仍处于「自动适应」的图（用户没手动缩放平移过）。
   // 注意：不能靠 clientHeight 判断视图是否可见——图容器有 min-height，隐藏视图里也能量到高度。
-  // 用户手动缩放/平移过：保持原样；否则恢复默认 100%（图比容器大时重新夹紧，避免悬在空白处）
   const pass = () => zoomers.forEach(z => {
     if (!z.st.wrap.isConnected) return;
     if (z.st.home) z.hide();
@@ -495,7 +589,13 @@ function initZoomPan(sel) {
   if (!svg) return;
 
   wrap.dataset.zoomReady = '1';
-  wrap.classList.add('zoom-wrap', 'grab');
+  wrap.classList.add('zoom-wrap', 'scroll');
+  // 内层「画布」：尺寸 = 图在当前缩放下的布局尺寸。滚动发生在 wrap 上，画布只负责撑出可滚区域。
+  const stage = el('div', 'zoom-stage');
+  wrap.insertBefore(stage, svg);
+  [wrap.querySelector('.zoom-ui'), wrap.querySelector('.zoom-hint')].forEach(n => {
+    if (n) wrap.appendChild(n);   // 控件与提示始终留在 wrap 末尾（浮层定位，随容器而非画布滚动）
+  });
 
   // 关键：图本身就是矢量 SVG。放大时不要用 CSS scale 去「拉伸绘制结果」
   // （那样文字与线宽会被位图化再拉伸，看起来发虚），
@@ -514,9 +614,10 @@ function initZoomPan(sel) {
   svg.style.transition = 'none';
   svg.style.maxWidth = 'none';
   svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+  stage.appendChild(svg);
 
-  // autoFit：用户还没手动缩放/平移过 —— 只有此时容器尺寸变化才自动重新「适应」
-  const st = { scale: 1, tx: 0, ty: 0, wrap, svg, naturalW, naturalH, autoFit: true, home: true };
+  // autoFit：用户还没手动缩放 —— 只有此时容器尺寸变化才自动重新「适应」
+  const st = { scale: 1, wrap, stage, svg, naturalW, naturalH, autoFit: true, home: true };
 
   // 控件放在面板标题栏右侧，不压住图（图占满整个剩余高度）
   const slot = wrap.closest('.panel') && wrap.closest('.panel').querySelector('.panel-hd .panel-tools');
@@ -525,32 +626,57 @@ function initZoomPan(sel) {
     '<button type="button" data-z="out" title="缩小（Ctrl+滚轮 / -）">−</button>' +
     '<span class="zoom-val">100%</span>' +
     '<button type="button" data-z="in" title="放大（Ctrl+滚轮 / +）">+</button>' +
-    '<button type="button" data-z="fit" title="适应宽度（0）">适应</button>' +
-    '<button type="button" data-z="reset" title="回到 100%">还原</button>';
+    '<button type="button" data-z="fit" title="适应宽度（0）">适应宽度</button>' +
+    '<button type="button" data-z="reset" title="回到适应宽度">还原</button>';
   if (slot) slot.appendChild(ui); else wrap.appendChild(ui);
-  const hint = el('div', 'zoom-hint', 'Ctrl/⌘ + 滚轮缩放 · 滚轮滚动 · 按住拖拽平移 · 双击放大');
-  wrap.appendChild(hint);
+  // 提示条放在 stage 内部并 sticky 到底部：图很长时它跟着画布一起停在视口底部，
+  // 不会像 position:absolute 那样贴着整张图的底边、跑到屏幕外面去。
+  const hint = el('div', 'zoom-hint', '滚轮 / 双指滑动上下左右查看 · Ctrl/⌘ + 滚轮缩放 · 按住拖动也能滑 · 双击放大');
+  stage.appendChild(hint);
   const valEl = ui.querySelector('.zoom-val') || { textContent: '' };
 
   // 缩放通过布局尺寸实现（非 transform），所以文字/线条始终按当前尺寸重新栅格化
+  // 画布内边距（与 .zoom-stage 的 padding 保持一致）。SVG 是 absolute + content-box，
+  // padding 不会自动把它推开，所以这里显式让出内边距，并把 stage 尺寸加上内边距——
+  // 否则 padding 只会把内容挤出容器，等于没留边。
+  const PAD_T = 12, PAD_R = 34, PAD_B = 16, PAD_L = 14;
   const apply = () => {
-    const { scale, tx, ty, naturalW: nw, naturalH: nh } = st;
-    st.svg.style.width = (nw * scale) + 'px';
-    st.svg.style.height = (nh * scale) + 'px';
-    st.svg.style.transform = `translate(${tx}px, ${ty}px)`;
+    const { scale, naturalW: nw, naturalH: nh } = st;
+    const w = nw * scale, h = nh * scale;
+    st.stage.style.width = (w + PAD_L + PAD_R) + 'px';
+    st.stage.style.height = (h + PAD_T + PAD_B) + 'px';
+    st.svg.style.width = w + 'px';
+    st.svg.style.height = h + 'px';
+    st.svg.style.left = PAD_L + 'px';
+    st.svg.style.top = PAD_T + 'px';
     valEl.textContent = Math.round(scale * 100) + '%';
-    const zoomed = Math.abs(scale - 1) > 0.01 || tx || ty;
-    wrap.classList.toggle('is-zoomed', !!zoomed);
+    wrap.classList.toggle('is-zoomed', Math.abs(scale - 1) > 0.01 || wrap.scrollTop > 0 || wrap.scrollLeft > 0);
   };
 
   const bounds = () => ({
-    w: wrap.clientWidth,
-    h: wrap.clientHeight,
+    w: Math.max(0, wrap.clientWidth - PAD_L - PAD_R),
+    h: Math.max(0, wrap.clientHeight - PAD_T - PAD_B),
     sw: st.naturalW,
     sh: st.naturalH
   });
 
-  // 以容器内某点（默认中心）为锚点缩放
+  // 原生滚动范围的上限（内容比容器小的时候 scrollWidth 会被 clientWidth 撑成一样大）
+  const maxScroll = () => ({
+    x: Math.max(0, wrap.scrollWidth - wrap.clientWidth),
+    y: Math.max(0, wrap.scrollHeight - wrap.clientHeight)
+  });
+
+  const setScroll = (x, y) => {
+    const m = maxScroll();
+    wrap.scrollLeft = Math.min(m.x, Math.max(0, x));
+    wrap.scrollTop = Math.min(m.y, Math.max(0, y));
+    if (Math.abs(st.scale - 1) > 0.01 || wrap.scrollTop > 0 || wrap.scrollLeft > 0) {
+      wrap.classList.add('is-zoomed');
+    }
+  };
+
+  // 以容器内某点（默认中心）为锚点缩放：先换算锚点在图里的比例位置，
+  // 缩放后把同一比例位置滚回锚点下方——这样「放大看哪里，就还在哪里」。
   const zoomAt = (factor, cx, cy) => {
     st.autoFit = false;
     st.home = false;
@@ -559,63 +685,33 @@ function initZoomPan(sel) {
     const py = cy == null ? rect.height / 2 : cy - rect.top;
     const next = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, st.scale * factor));
     if (next === st.scale) return;
-    const k = next / st.scale;
-    st.tx = px - k * (px - st.tx);
-    st.ty = py - k * (py - st.ty);
+    const ax = (wrap.scrollLeft + px - PAD_L) / st.scale;
+    const ay = (wrap.scrollTop + py - PAD_T) / st.scale;
     st.scale = next;
-    clampPan();
     apply();
+    const m = maxScroll();
+    wrap.scrollLeft = Math.min(m.x, Math.max(0, ax * next - px + PAD_L));
+    wrap.scrollTop = Math.min(m.y, Math.max(0, ay * next - py + PAD_T));
   };
 
-  // 限制平移范围：允许在「图比容器大」时自由拖动，否则不让图跑出视野
-  const clampPan = () => {
-    const { w, h, sw, sh } = bounds();
-    const vw = sw * st.scale, vh = sh * st.scale;
-    const margin = 40;
-    // 比容器小：居中；比容器大：贴住左上，底部/右侧只留最小可见边距
-    // （给了边距，100% 显示且图比容器高时，滚到底也停得住、不贴边）
-    const padX = Math.min(margin, Math.max(0, w - vw));
-    const padY = Math.min(margin, Math.max(0, h - vh));
-    if (vw <= w) st.tx = (w - vw) / 2;
-    else st.tx = Math.min(padX, Math.max(w - vw - padX, st.tx));
-    if (vh <= h) st.ty = (h - vh) / 2;
-    else st.ty = Math.min(padY, Math.max(h - vh - padY, st.ty));
-  };
-
-  // 「适应」：把整幅图缩进容器（时间序列图很长，通常取高度方向的缩放比）
+  // 「适应」= 适应宽度：按容器可用宽度定缩放，高度方向允许滚动
+  // （不要把几千像素高的长图硬塞进视口，会缩到 20% 以下糊成一团）。
+  // 这里「必须」铺满宽度（不留 0.6 的下限）：画布多出来的横向滚动条会在 fillMaximized 的画布上
+  // 叠加出纵向细节，反而让图贴边而不是留边。窄屏下宁可缩到 20%，也保证整幅横向可见。
   const fitAll = () => {
-    const { w, h, sw, sh } = bounds();
+    const { w, sw } = bounds();
     // 容器还没布局出尺寸（视图刚显示 / 面板宽度为 0）时不算一次有效贴合，交给下一轮 relayout
-    if (w < 80 || h < 60) return;
-    const k = Math.min(1, (w - 8) / sw, (h - 8) / sh);
-    // 高度方向允许缩到比手动下限更小，否则超长的时序图（如 2370px 高）会被卡住看不全
-    st.scale = Math.max(FIT_MIN, Math.min(1, k));
-    st.tx = (w - sw * st.scale) / 2;
-    st.ty = (h - sh * st.scale) / 2;
-    clampPan();
+    if (w < 80) return;
+    st.scale = Math.max(ZOOM_MIN, Math.min(1, w / sw));
     apply();
+    setScroll(0, 0);
   };
 
-  // 默认 100%（1:1）：按 SVG 原始尺寸显示，需要看全貌时点「适应」
-  const to100 = () => {
-    st.scale = 1;
-    st.tx = 0;
-    st.ty = 0;
-    clampPan();
-    apply();
-  };
-  // 「适应」：把整幅图缩进容器（chart 比容器大时通常取高度方向的缩放比）
-  const fitWidth = () => { fitAll(); };
-  // 「还原」：回到默认的 100%（手动操作后保留点击瞬间的居中/夹紧行为）
-  const reset = () => { to100(); };
-  // 默认视图 & 非手动状态下容器变化时的归位：严格 100%（1:1），与右上角显示的「100%」一致。
-  // 位置交给 clampPan 统一决定（放得下就居中，放不下就贴左上），
-  // 不要在这里写死贴底/贴顶，否则首屏与「拖一下之后」的位置会不一致。
-  const toHome = () => {
-    to100();
-    clampPan();
-    apply();
-  };
+  // 「还原」：回到默认的「适应宽度」，并从顶部看起
+  const reset = () => { toHome(); };
+  // 默认视图 & 非手动状态下容器变化时的归位：适应宽度 + 回到顶部。
+  // 用户手动缩放/滚动过（st.home=false）就不再干预，只保留他自己调好的缩放。
+  const toHome = () => { fitAll(); setScroll(0, 0); };
 
   ui.addEventListener('click', e => {
     const b = e.target.closest('button');
@@ -627,62 +723,83 @@ function initZoomPan(sel) {
     st.autoFit = false;
     if (z === 'in') zoomAt(1.25);
     else if (z === 'out') zoomAt(1 / 1.25);
-    else if (z === 'fit') fitWidth();
+    else if (z === 'fit') fitAll();
     else if (z === 'reset') reset();
   });
   ui.addEventListener('pointerdown', e => e.stopPropagation());
 
-  // 滚轮：只有 Ctrl/⌘ + 滚轮（含触控板捏合）才缩放，其余一律走浏览器原生滚动，
-  // 这样鼠标停在图上时页面/视图能正常上下滚（拖动画布改用按住左键拖拽）。
+  // 滚轮：只有 Ctrl/⌘ + 滚轮（含触控板捏合）才缩放；其余交给浏览器原生滚动。
+  // 图本身滚到边界后不再把事件甩给页面（否则滚着图会突然整页跟着滚）。
   wrap.addEventListener('wheel', e => {
     const zoomKey = e.ctrlKey || e.metaKey;
-    if (!zoomKey) {
-      if (!e.deltaY && !e.deltaX) return;
-      e.stopPropagation();
+    if (zoomKey) {
+      e.preventDefault();
+      const factor = Math.exp(-e.deltaY * 0.0015);
+      zoomAt(factor, e.clientX, e.clientY);
       return;
     }
-    e.preventDefault();
-    const factor = Math.exp(-e.deltaY * 0.0015);
-    zoomAt(factor, e.clientX, e.clientY);
+    if (!e.deltaX && !e.deltaY) return;
+    const m = maxScroll();
+    const atX = (e.deltaX < 0 && wrap.scrollLeft <= 0) || (e.deltaX > 0 && wrap.scrollLeft >= m.x - 1);
+    const atY = (e.deltaY < 0 && wrap.scrollTop <= 0) || (e.deltaY > 0 && wrap.scrollTop >= m.y - 1);
+    if (atX && atY) return;          // 已经到头：让页面接着滚
+    e.stopPropagation();
   }, { passive: false });
 
-  // 拖拽平移：必须「按住左键后移动超过阈值」才算拖拽，
-  // 单击不会挪动图（图上还有可点击的消息/节点），滚轮也不再改平移量。
-  const DRAG_START = 4;   // px：超过这个距离才进入拖拽
-  let pressing = false, dragging = false, lastX = 0, lastY = 0, downX = 0, downY = 0, moved = 0;
+  // 滚动即视为手动操作：之后容器尺寸变化不再把视图拉回默认位置
+  wrap.addEventListener('scroll', () => {
+    if (bgDrag) return;              // 拖动过程中不算「用户手动滚过」
+    st.autoFit = false;
+    st.home = false;
+    apply();   // 只刷新「是否放大」状态与百分比文字，不动滚动位置
+  }, { passive: true });
+
+  // 拖动平移：必须「按住左键后移动超过阈值」才算拖动，
+  // 单击不会挪动图（图上还有可点击的消息/节点）。拖动只改滚动量，
+  // 所以鼠标、触屏、触控板三种输入最终看到的是同一份滚动状态。
+  const DRAG_START = 4;   // px：超过这个距离才进入拖动
+  let pressing = false, bgDrag = false, lastX = 0, lastY = 0, downX = 0, downY = 0, moved = 0, pid = null;
   wrap.addEventListener('pointerdown', e => {
     if (e.button !== 0 || e.target.closest('.zoom-ui')) return;
-    pressing = true; dragging = false; moved = 0;
+    // 触屏/触控板单指交给浏览器原生滚动（CSS touch-action），鼠标准备自己接管
+    if (e.pointerType === 'touch') return;
+    pressing = true; bgDrag = false; moved = 0;
     lastX = downX = e.clientX; lastY = downY = e.clientY;
-    wrap.setPointerCapture && wrap.setPointerCapture(e.pointerId);
+    pid = e.pointerId;
   });
   wrap.addEventListener('pointermove', e => {
     if (!pressing) return;
     const dx = e.clientX - lastX, dy = e.clientY - lastY;
-    if (!dragging) {
+    if (!bgDrag) {
       if (Math.abs(e.clientX - downX) + Math.abs(e.clientY - downY) < DRAG_START) return;
-      dragging = true;
+      bgDrag = true;
       st.autoFit = false;
       st.home = false;
       wrap.classList.add('is-dragging');
+      wrap.setPointerCapture && wrap.setPointerCapture(e.pointerId);
     }
     moved += Math.abs(dx) + Math.abs(dy);
     lastX = e.clientX; lastY = e.clientY;
-    st.tx += dx; st.ty += dy;
-    clampPan();
-    apply();
+    wrap.scrollLeft -= dx;
+    wrap.scrollTop -= dy;
+    wrap.classList.toggle('is-zoomed',
+      Math.abs(st.scale - 1) > 0.01 || wrap.scrollTop > 0 || wrap.scrollLeft > 0);
   });
   const endDrag = () => {
     pressing = false;
-    if (!dragging) return;
-    dragging = false;
+    if (!bgDrag) return;
+    bgDrag = false;
     wrap.classList.remove('is-dragging');
+    if (wrap.hasPointerCapture && pid != null && wrap.hasPointerCapture(pid)) {
+      try { wrap.releasePointerCapture(pid); } catch (_) {}
+    }
+    pid = null;
   };
   wrap.addEventListener('pointerup', endDrag);
   wrap.addEventListener('pointercancel', endDrag);
   wrap.addEventListener('pointerleave', endDrag);
 
-  // 拖拽后不要触发图上的点击（例如点时序消息跳步骤）
+  // 拖动后不要触发图上的点击（例如点时序消息跳步骤）
   wrap.addEventListener('click', e => {
     if (moved > 6) { e.stopPropagation(); e.preventDefault(); moved = 0; }
   }, true);
@@ -694,33 +811,32 @@ function initZoomPan(sel) {
     zoomAt(e.shiftKey ? 1 / 1.6 : 1.6, e.clientX, e.clientY);
   });
 
+  // 键盘：方向键/PageUp/PageDown/空格 走浏览器原生滚动；0 = 还原，+/− = 缩放
   wrap.addEventListener('keydown', e => {
     st.autoFit = false;
     st.home = false;
-    if (e.key === '0') { reset(); }
-    if (e.key === '+' || e.key === '=') { zoomAt(1.25); }
-    if (e.key === '-' || e.key === '_') { zoomAt(1 / 1.25); }
+    if (e.key === '0') { reset(); e.preventDefault(); }
+    if (e.key === '+' || e.key === '=') { zoomAt(1.25); e.preventDefault(); }
+    if (e.key === '-' || e.key === '_') { zoomAt(1 / 1.25); e.preventDefault(); }
   });
   wrap.setAttribute('tabindex', '0');
 
-  // 容器尺寸变化（窗口缩放/切标签）时重新夹紧
+  // 容器尺寸变化（窗口缩放/切标签）时：默认态重新贴合；手动缩放态只重算可滚范围
   if (window.ResizeObserver) {
     new ResizeObserver(() => {
-      if (dragging) return;
-      // 默认 100% 下容器变化时回到左上角，不要沿用上一次的平移量
-      if (!wrap.classList.contains('is-zoomed')) toHome();
-      else { clampPan(); apply(); }
+      if (bgDrag) return;
+      if (st.home) { toHome(); return; }
+      apply();
     }).observe(wrap);
   }
 
   zoomers.push({ st, reset, fit: fitAll, hide: toHome });
-  // 默认 100%（1:1）：图按原始尺寸显示；比容器大时从左上角看起，可滚动/拖拽查看
+  // 默认「适应宽度」：图横向铺满画布，纵向超出就滚（不再让原始尺寸撑破容器）
   toHome();
 }
 
 
-
-
+/* ------------------------------ file tree */
 /* ------------------------------ file tree */
 const FOLDER_ICO = '<svg class="ico" viewBox="0 0 16 16"><path d="M1.5 4.2c0-.6.5-1.1 1.1-1.1h3l1.3 1.5h6.5c.6 0 1.1.5 1.1 1.1v6.1c0 .6-.5 1.1-1.1 1.1H2.6c-.6 0-1.1-.5-1.1-1.1z" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>';
 const FILE_ICO = '<svg class="ico" viewBox="0 0 16 16"><path d="M4 1.8h5l3 3v8.4c0 .5-.4.9-.9.9H4c-.5 0-.9-.4-.9-.9V2.7c0-.5.4-.9.9-.9z" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M9 1.8v3h3" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>';

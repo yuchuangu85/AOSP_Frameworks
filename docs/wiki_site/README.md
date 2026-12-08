@@ -152,9 +152,45 @@ Windows 下先设 `$env:PYTHONUTF8="1"`，否则 GBK 解码会直接抛 UnicodeD
 
 ## 新增一条链路
 
-1. 复制 `topics/shell-transition/` → `topics/<slug>/`，改 `topic.json` 的 meta/steps/p0/sequence/classes/architecture/flow。
-2. 用 `python3 docs/wiki_site/build.py` 反复构建，`problems` 会指出缺失的注释与 quote 不一致。
+**用脚本生成骨架，不要手抄已有主题**：
+
+```bash
+python3 docs/wiki_site/new_topic.py --slug my-topic --title "标题" --subtitle "副标题"
+# 想沿用某个主题的 lanes / phases（泳道配色、阶段划分属于版式的一部分）：
+python3 docs/wiki_site/new_topic.py --slug my-topic --title "标题" --from shell-transition
+```
+
+脚本会建好 `topics/<slug>/{topic.json, annotations/, deep/}`，并**直接写入新版三图数据**
+（`archGrid` / `seqDetail` / `flowDetail`），所以新建主题的页面版式和现有主题一致 ——
+四张图的留白、行背景、泳道、分区、缩放与滚动行为都由同一套渲染器产出。
+
+`build.py` 每次会打印版面模式，缺新版键的主题会被点名：
+
+```
+layout: 新版三图（archGrid / seqDetail / flowDetail）
+layout: 架构、时序、流程 仍用旧版渲染器（…缺失）；新建主题请用 docs/wiki_site/new_topic.py
+```
+
+之后：
+
+1. 填 `meta` / `steps` / `p0` / `classes` 与三张图的数据（只改数据，不碰渲染器）。
+2. `python3 docs/wiki_site/build.py --topic <slug>` 反复构建，`problems` 会指出缺失的注释与 quote 不一致。
 3. 逐行注释可以并行生成：每个 P0 函数一个 agent，按上面的 JSON 结构产出，构建期自动校验。
+4. 写完 `python3 docs/wiki_site/verify.py --topic <slug>`，必须输出 `problems: 0`。
+
+### 两套图渲染器的现状
+
+三张图历史上各有两条渲染路径，**产出的版式不一样**：
+
+| 图 | 新版（推荐，新建主题默认） | 旧版（仍在用） |
+| --- | --- | --- |
+| 架构 | `archGrid`：行=阶段、列=线程的网格，带行背景与列头 | `architecture`：绝对坐标手摆的 `groups/boxes` |
+| 时序 | `seqDetail`：lane × phase，带阶段带与数据载荷 | `sequence`：扁平消息列表 |
+| 流程 | `flowDetail`：分区 `regions` + 区内节点 | `flow`：单列链式节点 |
+
+目前 `render-thread-to-sf`、`view-traversal` 用新版；其余 8 个主题仍是旧版。
+容器层（缩放、拖动/滚动、留白、深浅色）两种渲染器完全共用，只有图的内部版式不同。
+把旧主题迁到新版只需改写这三份数据，`build.py` 会自动切换，不用改代码。
 
 ## 图数据格式（详细版）
 

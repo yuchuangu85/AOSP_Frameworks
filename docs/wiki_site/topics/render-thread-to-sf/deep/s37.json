@@ -1,0 +1,184 @@
+{
+ "step": "s37",
+ "title": "GPU 到底做了什么：命令从哪来、负载怎么算、什么会把它拖慢",
+ "tldr": "GPU 只吃命令：RT 提交后异步执行、用 fence 汇报完成；负载与时长由像素量与 overdraw、saveLayer、layer flush、着色器编译决定。",
+ "why": "前面 36 步讲的都是「谁在 CPU 上跑了什么」，但一帧真正的绘制发生在 GPU 上：Skia 只是把 draw op 翻译成 GL/Vulkan 命令，FlushAndSubmit 之后命令进了驱动队列就不再有人盯着它。如果只盯着 RT 的耗时，就会漏掉最贵的一类问题——RT 很快把命令交完、UI 也没卡，可 GPU 在 16.6ms 内没画完，等到 SF latch 时 acquire fence 还没 signal，这一帧就直接错过上屏；反过来，GPU 明明很空，帧率却上不去，那瓶颈一定在 CPU 侧的录制、同步或 buffer 回合（三缓冲被吃满）。所以理解 GPU 这一层，是为了回答两个具体问题：这帧的 GPU 时间耗在哪个 op 上，以及换掉哪个写法能把它降下来。",
+ "concepts": [
+  {
+   "term": "命令队列与异步执行",
+   "text": "RT 只负责把命令写进驱动队列（FlushAndSubmit 提交即返回，SkiaOpenGLPipeline.cpp:182），GPU 在自己的时间轴上按队列顺序执行；两者靠 fence 对齐，不靠 CPU 等待。"
+  },
+  {
+   "term": "overdraw（像素重复覆盖）",
+   "text": "同一个像素被画几次就要付几次片元着色代价。整屏背景 + 卡片背景 + 文字底衬叠加就是 3 倍 overdraw；这也是 GPU 负载最容易超预算的原因，且往往在 CPU 侧完全看不出来。"
+  },
+  {
+   "term": "saveLayer（离屏缓冲）",
+   "text": "alpha<1 的 View、backdrop filter、渲染特效都要先把子树画进一张离屏纹理再合成回来：多一次 render target 切换 + 一次额外全区域读写，代价常常是普通绘制的数倍（RenderNodeDrawable.cpp:468 的 saveLayerAlpha）。"
+  },
+  {
+   "term": "着色器编译与磁盘缓存",
+   "text": "GPU 真正执行的是编译好的着色器程序。没命中缓存时编译卡在 GL/Vulkan 驱动里，表现为「首帧或新界面第一帧特别慢」；ShaderCache 把编译结果存磁盘以便下次复用（ShaderCache.cpp:84/190）。"
+  },
+  {
+   "term": "纹理上传（pinImages）",
+   "text": "Bitmap、RenderEffect 的中间结果要变成 GPU 纹理才能被采样。prepareTextures 为真时会把可变图像 pin 进 GPU 缓存（SkiaGpuPipeline.cpp:115），pin 失败就退化成每帧上传，等于把内存带宽和 CPU-GPU 拷贝都压进关键路径。"
+  },
+  {
+   "term": "GPU fence / GpuCompleted",
+   "text": "fence 是 GPU 侧工作的完成凭证：App 的 acquire fence 表示「这块 buffer 的 GPU 渲染已完成」，SF 的 release fence 表示「合成已用完，可以复用」。FrameInfo 里的 GpuCompleted 就是 acquire fence 的 signal 时刻（CanvasContext.cpp:1044-1061），它才是一帧 GPU 用时的真实边界。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "渲染管线由属性选定：debug.hwui.renderer = skiagl | skiavk",
+   "ref": "base/libs/hwui/Properties.cpp:222",
+   "what": "同一份 display list 会走不同的 GPU 后端：skiavk 走 Vulkan 队列与 present 语义，skiagl 走 EGL/GLES。后端不同，同步点、可用的扩展（如 BufferAge 局部更新）都不一样，负载与耗时的可比性也因此不同。"
+  },
+  {
+   "call": "options.fReduceOpsTaskSplitting = ...kYes/kNo",
+   "ref": "base/libs/hwui/renderthread/RenderThread.cpp:275",
+   "what": "渲染上下文创建时决定「是否把一个 RenderPass 里的多个 ops task 合并」。合并能减少 render pass 切换与 tile 读写（省负载），但增大显存峰值；这是少数能通过属性直接改变 GPU 负载的开关。"
+  },
+  {
+   "call": "skgpu::ganesh::FlushAndSubmit(surface)",
+   "ref": "base/libs/hwui/pipeline/skia/SkiaOpenGLPipeline.cpp:182",
+   "what": "RT 的 CPU 时间到这一行就结束了：命令交给驱动队列后立刻返回。所以「RT 的 FlushAndSubmit 很快」并不能说明 GPU 不忙，真正的 GPU 时长必须看 fence。"
+  },
+  {
+   "call": "ATRACE_FORMAT(\"alpha caused saveLayer %dx%d\", ...)",
+   "ref": "base/libs/hwui/pipeline/skia/RenderNodeDrawable.cpp:468",
+   "what": "alpha<1 的子树走 saveLayerAlpha（468 行），backdrop filter 走 saveLayer(rec)（455 行）。trace 里这条带尺寸的标记就是 GPU 负载的嫌疑点：尺寸越大、层数越多，离屏带宽越离谱。"
+  },
+  {
+   "call": "cachedContext->flushAndSubmit();  // flush layers",
+   "ref": "base/libs/hwui/pipeline/skia/SkiaGpuPipeline.cpp:66",
+   "what": "每个需要更新的 TextureView / RenderLayer 都要单独渲染并 flush 一次（36-66 行），video 与 SurfaceView 场景里 GPU 负载随层数线性上涨，且这些 flush 都在 RT 上串行发生。"
+  },
+  {
+   "call": "skgpu::ganesh::PinAsTexture(...)",
+   "ref": "base/libs/hwui/pipeline/skia/SkiaGpuPipeline.cpp:121",
+   "what": "pin 成功则本帧采样已有纹理；pin 失败（115-127 行）后续会退化为重复上传。频繁失败时 GPU 带宽和 CPU 同步开销同时上升，且只在纹理缓存压力大时出现。"
+  },
+  {
+   "call": "frameInfo->set(FrameInfoIndex::GpuCompleted) = std::max(gpuCompleteTime, ...CommandSubmissionCompleted))",
+   "ref": "base/libs/hwui/renderthread/CanvasContext.cpp:1060",
+   "what": "gpuCompleteTime 取自 acquire fence 的 getSignalTime（1044）——这是源码里唯一能拿到「GPU 实际画完」时刻的地方。GpuCompleted 减去 CommandSubmissionCompleted 就是这一段 GPU 排队+执行时长。"
+  },
+  {
+   "call": "eglSwapBuffersWithDamageKHR(...)",
+   "ref": "base/libs/hwui/renderthread/EglManager.cpp:629",
+   "what": "带着 damage 区域 swap：局部更新时只处理脏区，GPU 只需覆盖一部分像素。damage 给错（过大）就等于让 GPU 白算，给错（过小）会露底——load 与正确性直接挂钩。"
+  },
+  {
+   "call": "Properties::waitForGpuCompletion → EglManager::fence()",
+   "ref": "base/libs/hwui/renderthread/EglManager.cpp:622",
+   "what": "默认关闭。打开后 RT 在 swap 前用 eglClientWaitSync 等 GPU 彻底画完——这条路径会把 GPU 时间直接搬进 CPU 关键路径，是 GPU 与流水线耦合的极端案例，也解释了为什么平时绝不能这么等。"
+  },
+  {
+   "call": "const bool expensiveBlurs = mLayerRequestingBackgroundBlur != nullptr;",
+   "ref": "native/services/surfaceflinger/CompositionEngine/src/Output.cpp:1451",
+   "what": "SF 自己也会用 GPU：需要 client 合成时，背景模糊与色彩空间转换被它显式判定为「昂贵渲染」，甚至要临时拉高 GPU 频率（1448-1460 的注释说明了原因）。"
+  },
+  {
+   "call": "auto fenceResult = renderEngine.drawLayers(...).get();",
+   "ref": "native/services/surfaceflinger/CompositionEngine/src/Output.cpp:1471",
+   "what": "client 合成的 GPU 工作记在 SF 合成线程上，返回的是 draw fence。同一帧里 app 与 SF 两个进程的 GPU 工作在同一个 GPU 上排队，两边的负载会互相挤占。"
+  },
+  {
+   "call": "timeStats->recordRenderEngineDuration(renderEngineStart, fence);",
+   "ref": "native/services/surfaceflinger/CompositionEngine/src/Output.cpp:1497",
+   "what": "SF 用「drawLayers 开始时刻 + draw fence」来统计合成耗时。要回答「这一帧的 GPU 时间去哪了」，就得把 app 侧的 acquire fence 区间和这里的 RenderEngine 区间拼起来看。"
+  }
+ ],
+ "state": [
+  {
+   "field": "驱动队列中的待执行命令",
+   "before": "仅第 14 步在 Skia 侧攒好的 draw op，还没进 GPU",
+   "after": "本帧全部命令已入队（SkiaOpenGLPipeline.cpp:182），GPU 从此独立推进",
+   "note": "RT 不等执行；队列里可能同时压着前一两帧，这是 CPU/GPU 重叠的前提，也是 GPU 排队延迟的来源"
+  },
+  {
+   "field": "acquire fence（buffer 的 GPU 完成信号）",
+   "before": "未创建",
+   "after": "由 backend 在提交后产生，随 queueBuffer 一起交给 BLAST/SF",
+   "note": "SF 的 latchBufferImpl 只看它是否已 signal，未 signal 就下一拍再来，不阻塞合成线程"
+  },
+  {
+   "field": "FrameInfo[CommandSubmissionCompleted]",
+   "before": "未设置",
+   "after": "max(commandSubmissionTime, SwapBuffers)；GL 上 commandSubmissionTime 恒为 kUnknownTime，故取 SwapBuffers",
+   "note": "GL 测不到「命令提交时刻」，所以 GL 上 GPU 起点的精度只有 swap 那一刻"
+  },
+  {
+   "field": "FrameInfo[GpuCompleted]",
+   "before": "未设置",
+   "after": "max(acquire fence signal 时刻, CommandSubmissionCompleted)",
+   "note": "GpuCompleted - CommandSubmissionCompleted = 排队 + 执行时长；若接近整帧预算，说明 GPU 是瓶颈而非 CPU"
+  },
+  {
+   "field": "GPU 显存中的纹理 / 离屏缓冲",
+   "before": "已有 pinned 图像与缓存纹理",
+   "after": "按本帧 saveLayer、layer 更新、纹理上传增删；pin 失败会退化为重复上传",
+   "note": "显存压力会反噬负载：分配失败时 Skia 只能降级（重绘/重新上传），耗时进一步上升"
+  }
+ ],
+ "threads": [
+  {
+   "name": "RenderThread（ThreadedRenderer 侧）",
+   "role": "把 display list 翻成 GPU 命令并提交，只等 CPU 侧同步，不等 GPU"
+  },
+  {
+   "name": "GPU（驱动 + 硬件，不在本仓库）",
+   "role": "按队列顺序执行命令，用 fence 汇报完成；把耗时暴露为 acquire/release fence 的 signal 时刻"
+  },
+  {
+   "name": "SurfaceFlinger 合成线程",
+   "role": "latch 时检查 acquire fence；需要 client 合成时自己也可能吃掉一段 GPU 时间（RenderEngine）"
+  },
+  {
+   "name": "驱动内部编译线程（不可控）",
+   "role": "着色器/pipeline 首次编译会卡住 RT，表现为偶发的首帧长尾，不在任何 app 线程的 trace 里"
+  }
+ ],
+ "pitfalls": [
+  {
+   "case": "看 RT 的 FlushAndSubmit 很轻松就以为 GPU 不忙",
+   "behavior": "提交即返回（SkiaOpenGLPipeline.cpp:182），RT 的耗时不含 GPU 执行时间；GPU 慢只会表现为 acquire fence 晚 signal、帧被 SF 跳过",
+   "ref": "base/libs/hwui/pipeline/skia/SkiaOpenGLPipeline.cpp:182"
+  },
+  {
+   "case": "把掉帧全算在 CPU 头上",
+   "behavior": "GpuCompleted 与 CommandSubmissionCompleted 的差若已接近帧预算，瓶颈在 GPU；此时继续优化 UI 录制不会有收益",
+   "ref": "base/libs/hwui/renderthread/CanvasContext.cpp:1060"
+  },
+  {
+   "case": "用 waitForGpuCompletion 让帧「看起来对齐」",
+   "behavior": "它让 RT 用 eglClientWaitSync 等 GPU 画完，把 GPU 时间搬进 CPU 关键路径，帧率只会更差；它只在测试基准里默认开启",
+   "ref": "base/libs/hwui/renderthread/EglManager.cpp:622"
+  },
+  {
+   "case": "给居中的大子树加 alpha 做淡入动画",
+   "behavior": "触发 saveLayerAlpha，整块子树先进离屏纹理再合成，GPU 负载按面积而非图元数增长；用 View 的属性动画代替，别让 alpha 穿过大容器",
+   "ref": "base/libs/hwui/pipeline/skia/RenderNodeDrawable.cpp:468"
+  },
+  {
+   "case": "以为 GPU 时长可以像 CPU 一样直接测",
+   "behavior": "hwui 里没有 GL_TIME_ELAPSED/timer query 的采集，GL 后端连 commandSubmissionTime 都给 kUnknownTime；能用的是 fence 区间与合成侧 RenderEngine 时长",
+   "ref": "base/libs/hwui/pipeline/skia/SkiaOpenGLPipeline.cpp:191"
+  }
+ ],
+ "debug": [
+  "perfetto 里先看 app 的 acquire fence 结束点（GpuCompleted）与命令提交点之间的距离，判断是 GPU 执行慢还是排队慢。",
+  "在 RT 轨道搜 alpha caused saveLayer / saveLayer，带尺寸的标记基本就是 GPU 负载超标的直接嫌疑。",
+  "对比同一界面的首帧与后续帧：首帧慢而后续快 = 着色器/pipeline 首次编译，看 ShaderCache 是否命中。",
+  "TextureView / SurfaceView 多的时候数 flush layers 的次数（SkiaGpuPipeline.cpp:66），每层都是一次独立 flush。",
+  "需要确认 SF 是否也在吃 GPU：看 trace 里的 hasClientComposition 与 RenderEngine 区间，以及 expensiveBlurs 那条判定。",
+  "dumpsys gfxinfo <pkg> framestats 里的 GPU 完成时刻可用于核对 acquire fence 的 signal 时间是否远超提交时间。"
+ ],
+ "next": [
+  "s15",
+  "s16",
+  "s29"
+ ]
+}

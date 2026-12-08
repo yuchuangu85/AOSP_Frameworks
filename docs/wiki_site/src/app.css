@@ -143,11 +143,13 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; ove
 /* 全景视图：阶段卡片固定在顶部，架构图占固定高度，下面的「P0 函数 / 一句话 / 学习路径」整体滚动 */
 #view-overview { overflow-y: auto; overscroll-behavior: contain; }
 #view-overview > .step-card { flex: none; }
-/* 架构图独立成页（标签「架构」）：面板占满剩余高度，画布铺满边缘，底部只留一点边距。
-   窗口太矮时（原图 560px 高放不下）允许纵向滚动，而不是把图裁掉。 */
-#view-arch { overflow-y: auto; overscroll-behavior: contain; }
-#view-arch > .panel { margin-bottom: 0; flex: 0 0 auto; min-height: 100%; }
-#view-arch > .panel > #diagram-arch { flex: 1 1 auto; min-height: 540px; }
+/* 架构图独立成页（标签「架构」）：面板撑满 stage 剩余高度，画布铺满边缘。
+   注意：这一页「不再」整页滚动 —— 滚动发生在画布内部。整页滚动时 .zoom-wrap 的
+   flex 高度会跟随内容（SVG 原始高度）一起长，等于画布永远没有滚动条，
+   结果只能整页滚、图还继续溢出屏幕。 */
+#view-arch { overflow: hidden; }
+#view-arch > .panel { margin-bottom: 0; flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+#view-arch > .panel > #diagram-arch { flex: 1 1 0; min-height: 0; }
 /* 架构图面板给固定高度（标题栏 + 画布），画布吃满面板剩余高度 */
 /* 架构图要「高度方向显示整体」：面板高度按窗口高度尽量给足（最高 88vh），
    保证常见的 1320×560 / 1240×560 图在 100% 下能整幅看到高度方向；放不下时可滚动/拖拽 */
@@ -175,18 +177,34 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; ove
 .grid-2 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 16px; align-items: start; }
 .diagram-wrap { padding: 12px 16px 18px; overflow: auto; }
 
-/* 图缩放/拖拽容器：盖住原有 padding，控件浮在右上角 */
-.zoom-wrap { position: relative; overflow: hidden; padding: 0; touch-action: none; flex: 1 1 auto; min-height: 260px; height: 62vh; }
-/* 视图内的图容器按剩余高度撑开，不再用 vh 固定 */
-.view .zoom-wrap { height: auto; }
+/* 图缩放/滚动容器：盖住原有 padding，控件浮在画布上。
+   平移统一走原生滚动（wrap 是可滚容器，stage 撑出内容尺寸），
+   touch-action 允许触屏/触控板的单指滑动直接翻看图，鼠标拖动由 JS 改 scrollLeft/scrollTop。 */
+.zoom-wrap { position: relative; overflow: auto; padding: 0; touch-action: pan-x pan-y; flex: 1 1 auto; min-height: 260px; height: 62vh; overscroll-behavior: contain; }
+/* 视图内的图容器按剩余高度撑开，不再用 vh 固定。
+   关键：必须有确定高度（flex:1 + min-height:0）才会出现「容器内滚动条」；
+   只写 height:auto 时，图的原始高度会把容器撑到和内容一样高，滚动就变成了整页滚动。 */
+.view .zoom-wrap { height: auto; flex: 1 1 0; min-height: 0; }
 .view { min-height: 0; }
-.zoom-wrap > svg {
+/* 内层画布：宽高由 JS 按「图原始尺寸 × 缩放」写死，它是滚动内容的真实边界 */
+/* 画布内边距：让图与容器边缘保持距离，放大或滚到边界时内容不会被"切"在边上 */
+/* 用 border-box：JS 直接把 stage 的宽高设成「图尺寸 + 内边距」，
+   若保持 content-box，内边距会再叠加一次，画布就会横向溢出（28px = 左右内边距）。 */
+.zoom-stage { position: relative; margin: 0; padding: 12px 34px 16px 14px; box-sizing: border-box; }
+.zoom-wrap > .zoom-stage > svg {
   display: block; position: absolute; left: 0; top: 0;
   max-width: none; user-select: none;
   /* 放大是改布局尺寸，文字与描边会重新栅格化，因此放大后依然锐利 */
 }
-.zoom-wrap.is-dragging { cursor: grabbing; }
-.zoom-wrap.grab { cursor: grab; }
+.zoom-wrap.is-dragging { cursor: grabbing; user-select: none; }
+.zoom-wrap.is-dragging * { cursor: grabbing !important; }
+.zoom-wrap.scroll { cursor: default; }
+/* 滚动条：细一点、只在需要时出现，别抢走图面的注意力 */
+.zoom-wrap { scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.18) transparent; }
+.zoom-wrap::-webkit-scrollbar { width: 10px; height: 10px; }
+.zoom-wrap::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.16); border-radius: 5px; border: 2px solid transparent; background-clip: content-box; }
+.zoom-wrap::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.3); background-clip: content-box; }
+.zoom-wrap::-webkit-scrollbar-corner { background: transparent; }
 .zoom-ui {
   position: absolute; top: 8px; right: 10px; display: flex; align-items: center; gap: 3px;
   padding: 2px 3px; border-radius: 8px; z-index: 3;
@@ -200,8 +218,15 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; ove
 }
 .zoom-ui button:hover { color: var(--tx); border-color: var(--accent, #4c8dff); }
 .zoom-ui .zoom-val { min-width: 38px; text-align: center; font: 11px/1 var(--mono); color: var(--tx-3); }
-.zoom-hint { position: absolute; left: 12px; bottom: 8px; z-index: 3; font: 10.5px/1.4 var(--mono); color: var(--tx-3); opacity: 0.75; pointer-events: none; }
-.zoom-wrap.is-zoomed .zoom-hint { opacity: 0; }
+.zoom-hint {
+  position: sticky; left: 12px; bottom: 0; z-index: 3; float: left;
+  width: max-content; max-width: calc(100% - 24px);
+  margin: -26px 0 6px 12px; padding: 2px 8px; border-radius: 6px;
+  background: var(--panel-solid, rgba(12,16,22,0.82));
+  font: 10.5px/1.4 var(--mono); color: var(--tx-3); pointer-events: none;
+}
+/* 放大/滚动后不再藏起来：此时正需要知道怎么继续拖/滚 */
+.zoom-wrap.is-zoomed .zoom-hint { opacity: 0.8; }
 
 .diagram { width: 100%; height: auto; display: block; }
 
@@ -283,6 +308,38 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; ove
 .crow .la { padding: 1px 12px 3px 12px; font: 11.5px/1.6 -apple-system, "PingFang SC", sans-serif; color: var(--tx-2); border-left: 1px solid rgba(255,255,255,0.05); }
 .crow .la .k { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
 .crow.hidden { display: none; }
+
+/* ---- 代码逐行：函数概览 + 分段解释 ---- */
+.p0-overview { border: 1px solid var(--line); border-left: 3px solid var(--wms); border-radius: 10px;
+  background: var(--panel); padding: 10px 14px; margin-bottom: 10px; }
+.p0-overview .p0-ov-hd { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.p0-overview .p0-ov-hd b { font: 600 13px/1.4 var(--mono); color: var(--tx); }
+.p0-overview .p0-ov-meta { font: 10.5px/1.4 var(--mono); color: var(--tx-3); }
+.p0-overview .p0-ov-why { margin: 6px 0; font-size: 13px; line-height: 1.7; color: var(--tx); }
+.p0-overview .p0-ov-row { font-size: 12px; line-height: 1.7; color: var(--tx-2); }
+.p0-overview .p0-ov-row .k { display: inline-block; min-width: 58px; margin-right: 6px;
+  font: 10px/1.6 var(--mono); letter-spacing: .06em; color: var(--tx-3); }
+.p0-overview .p0-ov-step { color: var(--wms); }
+
+.seg-summary { margin: 0 0 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); }
+.seg-summary .seg-hd { padding: 7px 12px; border-bottom: 1px solid var(--line);
+  font: 10.5px/1.4 var(--mono); letter-spacing: .06em; color: var(--tx-3); }
+.seg-summary .seg-list { margin: 0; padding: 6px 12px 10px 26px; }
+.seg-summary li { margin: 7px 0; font-size: 12.5px; line-height: 1.65; color: var(--tx-2); }
+.seg-summary .seg-no { display: inline-block; width: 18px; height: 18px; margin-right: 6px; border-radius: 50%;
+  border: 1px solid var(--line-2); color: var(--wms); font: 10.5px/18px var(--mono); text-align: center; }
+.seg-summary .seg-rg { margin-right: 8px; font: 10.5px/1.8 var(--mono); color: var(--tx-3); }
+.seg-summary .seg-tx { color: var(--tx-2); }
+
+.crow.seg-first { border-top: 1px solid var(--line); }
+.crow .la .seg-badge { display: inline-block; margin-right: 8px; padding: 0 7px; border-radius: 5px;
+  border: 1px solid var(--line); font: 10px/1.8 var(--mono); color: var(--tx-3); white-space: nowrap; }
+.crow .la .seg-badge b { margin-right: 5px; color: var(--tx); font-weight: 600; }
+.crow .la .seg-lead { color: var(--tx-2); font-size: 12px; }
+.crow .la .seg-lead b, .seg-summary .seg-tx b { color: var(--tx); font-weight: 600; }
+.crow .la .seg-lead code, .seg-summary .seg-tx code { font: 11px/1.5 var(--mono); color: var(--shell);
+  background: rgba(255,255,255,0.05); padding: 0 4px; border-radius: 4px; }
+[data-theme="light"] .crow .la .seg-lead code, [data-theme="light"] .seg-summary .seg-tx code { background: rgba(62,50,34,.06); }
 .code-empty { padding: 40px; text-align: center; color: var(--tx-3); }
 
 /* ---------------- risk ---------------- */
@@ -391,8 +448,8 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; ove
 .card-box b { color: var(--tx); font-weight: 600; }
 @media (max-width: 1180px) { .card-box { grid-template-columns: 1fr 1fr; } }
 
-/* 时序图：面板撑满 stage 剩余高度，图在容器内缩放/平移，不再另设 max-height */
-#diagram-seq.zoom-wrap { max-height: none; overflow: hidden; }
+/* 时序图：面板撑满 stage 剩余高度，图在容器内滚动/缩放查看，不再另设 max-height */
+#diagram-seq.zoom-wrap { max-height: none; }
 
 /* ---------------- deep read ---------------- */
 .scenario { display: flex; gap: 0; align-items: stretch; overflow-x: auto; border: 1px solid var(--line);
@@ -651,6 +708,7 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; ove
 /* ---------------- detailed diagrams ---------------- */
 .rowband { fill: rgba(255,255,255,0.035); }
 [data-theme="light"] .rowband { fill: rgba(14,24,38,0.028); }
+/* 行背景 / 列头单 <rect> 无法自适应：宽度由构建期的 archGrid 算出（见 build.py） */
 .rn { font: 600 12px/1 var(--mono); fill: var(--tx); letter-spacing: .04em; }
 .rnote { font-size: 10.5px; fill: var(--tx-3); }
 .colhd { fill: rgba(255,255,255,0.055); }
