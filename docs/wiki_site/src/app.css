@@ -154,8 +154,9 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; ove
 #view-overview > .grid-2 { flex: 0 0 auto; padding-bottom: 4px; }
 /* 步骤卡现在是架构图下面的第一块：在网格里占满一整行，其余三块仍按两列排 */
 #view-overview .grid-2 > .step-card { grid-column: 1 / -1; margin-bottom: 0; }
-/* 步骤卡与下面两块之间的行距统一由网格 gap 提供（不要给单个面板加 margin，否则同排两块会错位） */
-#view-overview .grid-2 { row-gap: 28px; }
+/* 全景页网格：行距与列距统一；网格内面板不再额外带下外边距（否则与行距叠加成 32px） */
+#view-overview .grid-2 { row-gap: 16px; column-gap: 16px; }
+#view-overview .grid-2 > .panel { margin-bottom: 0; }
 
 /* 平铺式视图（精读 / 代码逐行）本身滚动，卡片不会被 flex 压扁 */
 .view.is-on.view-scroll { display: block; flex: 1 1 auto; overflow: auto; overscroll-behavior: contain; }
