@@ -1,0 +1,124 @@
+{
+ "notes": [
+  {
+   "at": 1,
+   "kind": "note",
+   "text": "到期后的**原生终检**：是复查，不是再等一轮。",
+   "quote": "void InputDispatcher::processNoFocusedWindowAnrLocked() {"
+  },
+  {
+   "at": 2,
+   "kind": "note",
+   "text": "前置断言：调用方必须保证状态存在。",
+   "quote": "LOG_IF(FATAL, !mNoFocusedWindowAnrState.has_value()) << \"Must have a valid ANR state\";"
+  },
+  {
+   "at": 4,
+   "kind": "note",
+   "text": "用记录的 display 重新取当前焦点应用——等待期间可能已换应用。",
+   "quote": "// Check if the application that we are waiting for is still focused."
+  },
+  {
+   "at": 5,
+   "kind": "branch",
+   "text": "**比较 applicationToken 身份**，不是句柄指针相等。",
+   "quote": "std::shared_ptr<InputApplicationHandle> focusedApplication ="
+  },
+  {
+   "at": 6,
+   "kind": "note",
+   "text": "按记录的 display 取句柄。",
+   "quote": "getValueByKey(mFocusedApplicationHandlesByDisplay, mAwaitedApplicationDisplayId);"
+  },
+  {
+   "at": 7,
+   "kind": "branch",
+   "text": "应用为 null（已被删除）也算「变了」。",
+   "quote": "if (focusedApplication == nullptr ||"
+  },
+  {
+   "at": 8,
+   "kind": "branch",
+   "text": "比对 token：同一个应用才继续检查窗口。",
+   "quote": "focusedApplication->getApplicationToken() !="
+  },
+  {
+   "at": 9,
+   "kind": "note",
+   "text": "token 不同 → 不该再等它。",
+   "quote": "mNoFocusedWindowAnrState->applicationHandle->getApplicationToken()) {"
+  },
+  {
+   "at": 10,
+   "kind": "note",
+   "text": "理论上会被复位拦住，这里只是兜底。",
+   "quote": "// Unexpected because we should have reset the ANR timer when focused application changed"
+  },
+  {
+   "at": 11,
+   "kind": "note",
+   "text": "日志说明「等窗口期间焦点应用已经变了」。",
+   "quote": "ALOGE(\"Waited for a focused window, but focused application has already changed to %s\","
+  },
+  {
+   "at": 12,
+   "kind": "note",
+   "text": "日志参数：新应用名。",
+   "quote": "focusedApplication->getName().c_str());"
+  },
+  {
+   "at": 13,
+   "kind": "branch",
+   "text": "应用已变：直接返回，这次超时作废。",
+   "quote": "return; // The focused application has changed."
+  },
+  {
+   "at": 14,
+   "kind": "note",
+   "text": "应用检查分支结束。",
+   "quote": "}"
+  },
+  {
+   "at": 16,
+   "kind": "note",
+   "text": "取同一 display 的当前焦点窗口。",
+   "quote": "const sp<WindowInfoHandle>& focusedWindowHandle ="
+  },
+  {
+   "at": 17,
+   "kind": "note",
+   "text": "焦点窗口句柄：窗口可能出现得很晚，所以每次到期都要重新取。",
+   "quote": "getFocusedWindowHandleLocked(mAwaitedApplicationDisplayId);"
+  },
+  {
+   "at": 18,
+   "kind": "branch",
+   "text": "窗口回来了 → 不需要 ANR。",
+   "quote": "if (focusedWindowHandle != nullptr) {"
+  },
+  {
+   "at": 19,
+   "kind": "branch",
+   "text": "**非空窗口就足以抑制上报**，不再比对窗口归属。",
+   "quote": "return; // We now have a focused window. No need for ANR."
+  },
+  {
+   "at": 20,
+   "kind": "note",
+   "text": "窗口检查分支结束。",
+   "quote": "}"
+  },
+  {
+   "at": 21,
+   "kind": "call",
+   "text": "两个条件都仍成立才上报：交给 onAnrLocked 快照成回调命令。",
+   "quote": "onAnrLocked(mNoFocusedWindowAnrState->applicationHandle);"
+  },
+  {
+   "at": 22,
+   "kind": "note",
+   "text": "方法结束。",
+   "quote": "}"
+  }
+ ]
+}

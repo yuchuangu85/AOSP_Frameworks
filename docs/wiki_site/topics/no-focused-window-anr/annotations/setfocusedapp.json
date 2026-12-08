@@ -1,0 +1,88 @@
+{
+ "notes": [
+  {
+   "at": 1,
+   "kind": "note",
+   "text": "焦点应用变更入口：只更新应用状态，**不启动**任何 ANR 计时。",
+   "quote": "void InputDispatcher::setFocusedApplicationLocked("
+  },
+  {
+   "at": 3,
+   "kind": "data",
+   "text": "入参是要设置的应用句柄，可为 null（按 display 删除）。",
+   "quote": "const std::shared_ptr<InputApplicationHandle>& inputApplicationHandle) {"
+  },
+  {
+   "at": 4,
+   "kind": "data",
+   "text": "先取旧句柄，用于判断是否真的发生变化。",
+   "quote": "std::shared_ptr<InputApplicationHandle> oldFocusedApplicationHandle ="
+  },
+  {
+   "at": 5,
+   "kind": "data",
+   "text": "先取旧句柄，用于判断是否真的发生变化。",
+   "quote": "getValueByKey(mFocusedApplicationHandlesByDisplay, displayId);"
+  },
+  {
+   "at": 7,
+   "kind": "branch",
+   "text": "句柄没变（同一指针）直接返回，连复位都不做。",
+   "quote": "if (sharedPointersEqual(oldFocusedApplicationHandle, inputApplicationHandle)) {"
+  },
+  {
+   "at": 9,
+   "kind": "note",
+   "text": "结构行：分支/作用域收尾（与相邻逻辑一致）。",
+   "quote": "}"
+  },
+  {
+   "at": 11,
+   "kind": "note",
+   "text": "句柄变了才更新 map；传 null 时按 display 删除条目（Java 侧 JNI 对 null 另有提前返回）。",
+   "quote": "// Set the new application handle."
+  },
+  {
+   "at": 13,
+   "kind": "state",
+   "text": "写入新句柄：之后的焦点目标查找会用它作为 focusedApplicationHandle。",
+   "quote": "mFocusedApplicationHandlesByDisplay[displayId] = inputApplicationHandle;"
+  },
+  {
+   "at": 14,
+   "kind": "branch",
+   "text": "null 句柄走删除分支。",
+   "quote": "} else {"
+  },
+  {
+   "at": 15,
+   "kind": "state",
+   "text": "删除该 display 的条目，后续查找会得到「没有焦点应用」。",
+   "quote": "mFocusedApplicationHandlesByDisplay.erase(displayId);"
+  },
+  {
+   "at": 16,
+   "kind": "note",
+   "text": "结构行：分支/作用域收尾（与相邻逻辑一致）。",
+   "quote": "}"
+  },
+  {
+   "at": 18,
+   "kind": "note",
+   "text": "**复位点 2**：旧应用已不是焦点，等它没有意义。",
+   "quote": "// No matter what the old focused application was, stop waiting on it because it"
+  },
+  {
+   "at": 19,
+   "kind": "note",
+   "text": "说明性注释：no longer focused.",
+   "quote": "// no longer focused."
+  },
+  {
+   "at": 20,
+   "kind": "note",
+   "text": "**复位点 2**：旧应用已不是焦点，等它没有意义。",
+   "quote": "resetNoFocusedWindowTimeoutLocked();"
+  }
+ ]
+}

@@ -1,0 +1,46 @@
+{
+ "title": "原生终检：应用 token 仍是同一个，窗口仍然为空",
+ "tldr": "复查「等待的应用 token」与「该 display 的焦点窗口」：token 变了只记日志返回；窗口非空直接返回；两者都仍成立才 onAnrLocked。",
+ "why": "这是原生侧最后一道闸门，也是「窗口刚好在到期前回来」不会误报的依据。理解它就能解释为什么同一时刻的竞态结果取决于这两次读取。",
+ "concepts": [
+  {
+   "term": "applicationToken",
+   "text": "应用身份，比较它而非句柄指针。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "void InputDispatcher::processNoFocusedWindowAnrLocked() {",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1034",
+   "what": "终检入口。"
+  },
+  {
+   "call": "if (focusedApplication == nullptr ||",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1040",
+   "what": "应用为空或 token 不同 → 返回。"
+  },
+  {
+   "call": "if (focusedWindowHandle != nullptr) {",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1051",
+   "what": "窗口回来了 → 不需要 ANR。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mNoFocusedWindowAnrState",
+   "before": "到期状态",
+   "after": "仍存在（由调用方随后复位）",
+   "note": "本函数只读不写状态。"
+  }
+ ],
+ "threads": "输入派发线程。",
+ "pitfalls": [
+  "以为会比对窗口是否属于该应用：非空窗口就足以抑制上报。",
+  "把「应用已换」当成会上报。"
+ ],
+ "debug": [
+  "看 ALOGE 里 focused application has already changed 的日志。"
+ ],
+ "next": "上报是怎么交给 policy 的？见第 13 步。",
+ "step": "s12"
+}

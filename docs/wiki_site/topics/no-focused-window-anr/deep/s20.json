@@ -1,0 +1,46 @@
+{
+ "title": "焦点恢复：按 display 找回被记的不响应应用",
+ "tldr": "onFocusChanged 在新焦点窗口所在 display 查到记录的应用；只有新焦点窗口属于该应用，才通知 AMS 输入已恢复。",
+ "why": "这是「怎么算恢复正常」的判据：不是应用自己说好，而是「它真正拿到了焦点窗口」。理解这点可以解释为什么只是请求焦点并不会清掉 ANR 状态。",
+ "concepts": [
+  {
+   "term": "inputDispatchingResumed",
+   "text": "通知 AMS 该进程输入已恢复，会请求关闭其 ANR 对话框。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "void onFocusChanged(WindowState newFocus) {",
+   "ref": "base/services/core/java/com/android/server/wm/AnrController.java:374",
+   "what": "恢复入口。"
+  },
+  {
+   "call": "if (unresponsiveApp == null || unresponsiveApp != newFocus.mActivityRecord) {",
+   "ref": "base/services/core/java/com/android/server/wm/AnrController.java:378",
+   "what": "新焦点必须属于该应用。"
+  },
+  {
+   "call": "mService.mAmInternal.inputDispatchingResumed(unresponsiveApp.getPid());",
+   "ref": "base/services/core/java/com/android/server/wm/AnrController.java:382",
+   "what": "通知 AMS 恢复。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mUnresponsiveAppByDisplay",
+   "before": "有记录",
+   "after": "移除",
+   "note": "避免重复恢复。"
+  }
+ ],
+ "threads": "WMS 主线程。",
+ "pitfalls": [
+  "以为恢复会撤销已经发生的超时。",
+  "以为应用自己会清掉 ANR 状态。"
+ ],
+ "debug": [
+  "看 inputDispatchingResumed 的调用时机。"
+ ],
+ "next": "哪些情况根本不触发？见第 21 步。",
+ "step": "s20"
+}

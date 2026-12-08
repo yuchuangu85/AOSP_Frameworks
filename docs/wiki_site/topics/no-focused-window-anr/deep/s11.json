@@ -1,0 +1,50 @@
+{
+ "title": "到期检查：processAnrsLocked 独立于预警开关",
+ "tldr": "每轮循环分别评估 processPreAnrsLocked 与 processAnrsLocked；到期时先处理再 reset，然后要求立刻重排唤醒。",
+ "why": "两个检查并列而非嵌套，是「关掉预警仍有 ANR」的代码依据。同时注意 reset 在 processNoFocusedWindowAnrLocked 之后——它是收尾，不是取消。",
+ "concepts": [
+  {
+   "term": "processAnrsLocked",
+   "text": "正式 ANR 检查，返回下一次检查时刻。"
+  },
+  {
+   "term": "LLONG_MIN",
+   "text": "要求 Looper 立即重新轮询。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "void InputDispatcher::processAnrsLocked() {",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1143",
+   "what": "遍历等待中的 ANR 状态。"
+  },
+  {
+   "call": "processNoFocusedWindowAnrLocked();",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1149",
+   "what": "到期先做原生终检。"
+  },
+  {
+   "call": "resetNoFocusedWindowTimeoutLocked();",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1150",
+   "what": "随后复位状态。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mNoFocusedWindowAnrState",
+   "before": "存在且已到期",
+   "after": "清空",
+   "note": "清空不代表没上报。"
+  }
+ ],
+ "threads": "输入派发线程。",
+ "pitfalls": [
+  "以为 reset 会撤销已经发出的上报。",
+  "以为预警关闭会跳过正式检查。"
+ ],
+ "debug": [
+  "注意 processAnrsLocked 的返回值如何影响下次唤醒。"
+ ],
+ "next": "终检具体查什么？见第 12 步。",
+ "step": "s11"
+}

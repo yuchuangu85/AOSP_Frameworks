@@ -15,12 +15,25 @@
 | `render-thread-to-sf` | `dist/render-thread-to-sf.html` | 36 步 / 10 函数逐行（561 条）/ 36 篇精读 / 234 方法清单 / 36 文件 |
 | `sf-compose-to-display` | `dist/sf-compose-to-display.html` | 24 步 / 10 函数逐行（1043 条，行覆盖 100%）/ 24 篇精读 / 9 文件 |
 | `shell-transition` | `dist/shell-transition.html` | 42 步 / 13 函数逐行 / 732 条注释 / 42 篇精读 |
+| `no-focused-window-anr` | `dist/no-focused-window-anr.html` | 22 步 / 6 函数逐行（163 条，覆盖 96%）/ 22 篇精读 / 10 文件 |
 
 > 上表按**一帧的真实发生顺序**排列（导航页 `dist/index.html` 同序）：输入事件 → View 请求刷新 → 交棒 RenderThread → RT 回放并交给 SF → SF 合成上屏；`shell-transition` 是跨窗口的一层；`binder-ipc` 是贯穿所有链路的进程间通道，两者放在最后。
 
 ANR 文档：`anr/`（由 `docs/ANR/tools/md2html.py` 从 `docs/ANR/*.md` 生成，9 篇 + index，含本地 mermaid）。
 
-导航页：`dist/index.html` —— 由 `make_index.py` 扫描 `dist/*.html` 的 payload 自动生成（9 个主题卡 + 15 个 `docs/Model` 模型页），每次构建结束会自动刷新；也可单独跑 `python3 docs/wiki_site/make_index.py`。构建时用 `--topic <slug>` 指定主题。
+导航页：`dist/index.html` —— 由 `make_index.py` 扫描 `dist/*.html` 的 payload 与 `models/` 自动生成（9 个主题卡 + 16 个模型页），每次构建结束会自动刷新；也可单独跑 `python3 docs/wiki_site/make_index.py`。构建时用 `--topic <slug>` 指定主题。
+
+模型页：`models/` —— 由 `build_models.py` 把 `docs/Model/` 的 16 个模型页**完整改排为 wiki 版式**（不是 iframe 套壳）：
+- 每个页面抽取原生正文（章节 / 表格 / 代码块 / SVG 图 / 交互挂载点与脚本），去掉原页面的顶栏、主题按钮和全局外壳，
+  重排进 wiki 骨架（`model_shell.py`）：页头 + 左侧「模型导航 + 本篇目录」+ 面板正文，样式复用 `src/app.css`；
+- `h2/h3` 自动生成左侧目录，滚动高亮、点击平滑定位；
+- 原页面里状态驱动的交互（阶段切换按钮、折叠块、SVG 时间轴）保留并行之有效；
+- 原页面的样式表只保留组件布局，颜色/字体统一交给 wiki 变量，避免两套主题打架；
+- `models/index.html`：wiki 版式的模型索引（分组卡片 + 图上/小节数），已收录进 `dist/index.html` 的「模型页」板块。
+
+改模型页后重新跑 `python3 docs/wiki_site/build_models.py`（`build.py` 结束时会自动同步）；`--check` 只校验产物是否齐全。源目录 `docs/Model/` 保持不变。
+
+改模型页后重新跑 `python3 docs/wiki_site/build_models.py`（`build.py` 结束时会自动同步）；`--check` 只校验产物是否齐全。源目录 `docs/Model/` 保持不变。
 
 当前主题细节：**Shell Transition（android17-release）**
 产物：`dist/shell-transition.html`（约 440 KB，双击即开，零外部依赖）

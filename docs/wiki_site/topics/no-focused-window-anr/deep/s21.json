@@ -1,0 +1,50 @@
+{
+ "title": "不触发这一路计时的情形（对照）",
+ "tldr": "没有进入目标选择的事件、pointer 触摸、焦点应用与窗口都为空，都不会建立等待；可见但 NOT_FOCUSABLE 的窗口能接触摸、不能接键。",
+ "why": "排查时先排除这些情形，能省掉大量无效怀疑。尤其「屏幕有画面却报 ANR」常被误判为渲染问题，实际是输入焦点资格问题。",
+ "concepts": [
+  {
+   "term": "hit test",
+   "text": "pointer 事件按坐标命中窗口。"
+  },
+  {
+   "term": "可触摸 ≠ 可聚焦",
+   "text": "两种输入能力彼此独立。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "const bool isPointerEvent = isFromSource(entry->source, AINPUT_SOURCE_CLASS_POINTER);",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2194",
+   "what": "pointer 走命中测试。"
+  },
+  {
+   "call": "if (focusedWindowHandle == nullptr && focusedApplicationHandle == nullptr) {",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2451",
+   "what": "都为空 → FAILED。"
+  },
+  {
+   "call": "bool FocusResolver::isTokenFocusable(const sp<InputWindowHandle>& windowHandle,",
+   "ref": "native/services/inputflinger/dispatcher/FocusResolver.cpp:170",
+   "what": "资格判定。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mNoFocusedWindowAnrState",
+   "before": "无",
+   "after": "仍无",
+   "note": "这些情形下永远不会创建。"
+  }
+ ],
+ "threads": "输入派发线程。",
+ "pitfalls": [
+  "把「界面显示出来了」当成焦点已就绪。",
+  "把普通触摸当成会触发本 ANR。"
+ ],
+ "debug": [
+  "查窗口 inputConfig 与事件 source。"
+ ],
+ "next": "超时值到底怎么来的？见第 22 步。",
+ "step": "s21"
+}

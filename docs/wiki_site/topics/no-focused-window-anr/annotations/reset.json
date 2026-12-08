@@ -1,0 +1,28 @@
+{
+ "notes": [
+  {
+   "at": 1,
+   "kind": "note",
+   "text": "复位唯一实现：清掉整个等待状态（含「已预警」标记），所有复位入口最终都调到这里。",
+   "quote": "void InputDispatcher::resetNoFocusedWindowTimeoutLocked() {"
+  },
+  {
+   "at": 2,
+   "kind": "note",
+   "text": "只在 DEBUG_FOCUS 下打日志：复位是常规路径（每次拿到焦点窗口都会走）。",
+   "quote": "LOG_IF(INFO, DEBUG_FOCUS) << \"Resetting ANR timeouts.\";"
+  },
+  {
+   "at": 3,
+   "kind": "state",
+   "text": "清状态。注意它**不会**撤销已经排入队列的上报命令，也不代表事件被丢弃（事件可能被重新入队）。",
+   "quote": "mNoFocusedWindowAnrState.reset();"
+  },
+  {
+   "at": 4,
+   "kind": "note",
+   "text": "方法结束。",
+   "quote": "}"
+  }
+ ]
+}

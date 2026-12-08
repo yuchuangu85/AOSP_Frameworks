@@ -1,0 +1,50 @@
+{
+ "title": "可选 pre-ANR 预警：feature flag 控制",
+ "tldr": "pre-ANR 仅在 feature flag 开启时运行，按 deadline 反推预警点；不影响正式 ANR。",
+ "why": "预警常被误解成「提前报 ANR」。实际上它是独立的通知通道，用于让 policy 提前准备（例如抓 trace）；关掉它不影响正式 ANR 的发生。",
+ "concepts": [
+  {
+   "term": "pre-ANR",
+   "text": "截止前的提前通知，不等同于 ANR 处理。"
+  },
+  {
+   "term": "HW multiplier",
+   "text": "硬件超时倍率，同时作用于超时与预警窗口。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "void InputDispatcher::processNoFocusedWindowPreAnrLocked(...)",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1071",
+   "what": "按截止时间反推预警点。"
+  },
+  {
+   "call": "void InputDispatcher::processPreAnrsLocked(...)",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1120",
+   "what": "只在 flag 开启时被调用。"
+  },
+  {
+   "call": "mAnrWarningCallbackInputDispatcherEnabled",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.h:1031",
+   "what": "由 enable_anr_warning_callback_input_dispatcher 生成。"
+  }
+ ],
+ "state": [
+  {
+   "field": "notifiedPreAnr",
+   "before": "false",
+   "after": "true",
+   "note": "同一等待状态最多预警一次；reset 会连这个标记一起清掉。"
+  }
+ ],
+ "threads": "输入派发线程。",
+ "pitfalls": [
+  "以为关掉 flag 就不会 ANR。",
+  "以为预警点固定是 2000 ms。"
+ ],
+ "debug": [
+  "确认设备上生成的 flag 值（源码不能证明）。"
+ ],
+ "next": "正式到期检查在哪？见第 11 步。",
+ "step": "s10"
+}

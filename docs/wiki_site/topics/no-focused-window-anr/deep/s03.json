@@ -1,0 +1,51 @@
+{
+ "title": "焦点窗口走另一条路：SurfaceControl 事务里的 input token",
+ "tldr": "窗口焦点由 InputMonitor.requestFocus 写进 SurfaceControl 事务，SF 执行并回投后才可能生效。",
+ "why": "WMS「已经请求焦点」与「原生已授予焦点」之间存在异步窗口，这是本页 ANR 的物理来源。理解 SF 的回投时机，才能理解为什么窗口「看起来已经显示了」却没有输入焦点。",
+ "concepts": [
+  {
+   "term": "input transaction",
+   "text": "带 input-channel token 的 SurfaceControl 事务。"
+  },
+  {
+   "term": "mInputFocusRequestTimeMillis",
+   "text": "WMS 发出请求的时刻，用于迟到焦点请求的归因。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "void requestFocus(...)",
+   "ref": "base/services/core/java/com/android/server/wm/InputMonitor.java:517",
+   "what": "把 token 写进 display 的 input 事务。"
+  },
+  {
+   "call": "SurfaceFlinger::updateInputFlinger(...)",
+   "ref": "native/services/surfaceflinger/SurfaceFlinger.cpp:4836",
+   "what": "在 BackgroundExecutor 上执行并回投。"
+  },
+  {
+   "call": "InputDispatcher::setFocusedWindow(...)",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:7247",
+   "what": "用请求 token 在原生侧解析焦点。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mInputFocus",
+   "before": "旧 token",
+   "after": "新请求 token",
+   "note": "只是 WMS 侧记录，不是焦点已生效的证明。"
+  }
+ ],
+ "threads": "WMS 主线程 → SF BackgroundExecutor。",
+ "pitfalls": [
+  "以为 mInputFocus 非空就代表窗口能收键。",
+  "忽略 SF 回投的异步性。"
+ ],
+ "debug": [
+  "看 SF 的 input 事务是否执行、window info 是否更新。",
+  "对比 requestFocus 时刻与窗口首次出现在 window info 的时刻。"
+ ],
+ "next": "原生如何判定 token 合格？见第 4 步。",
+ "step": "s03"
+}

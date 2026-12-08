@@ -1,0 +1,50 @@
+{
+ "title": "两个句柄：应用在、窗口不在，建立等待",
+ "tldr": "窗口空、应用非空且尚无状态才建等待；两者都空则 FAILED 丢弃。",
+ "why": "这三种组合对应页面上三种不同结局：丢弃、等待、正常投递。把它们分清楚，才能判断一次 ANR 到底该不该发生。",
+ "concepts": [
+  {
+   "term": "FAILED",
+   "text": "注入结果：事件被丢弃，不创建等待。"
+  },
+  {
+   "term": "PENDING",
+   "text": "注入结果：目标未定，事件保留待重试。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "sp<WindowInfoHandle> focusedWindowHandle = getFocusedWindowHandleLocked(displayId);",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2445",
+   "what": "取焦点窗口，可能为 null。"
+  },
+  {
+   "call": "if (focusedWindowHandle == nullptr && focusedApplicationHandle == nullptr) {",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2451",
+   "what": "两个都空 → 直接 FAILED。"
+  },
+  {
+   "call": "if (focusedWindowHandle == nullptr && focusedApplicationHandle != nullptr) {",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2469",
+   "what": "本页主线的入口条件。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mNoFocusedWindowAnrState",
+   "before": "无",
+   "after": "待创建",
+   "note": "下面一步才真正创建。"
+  }
+ ],
+ "threads": "输入派发线程。",
+ "pitfalls": [
+  "以为没有窗口就会 ANR：还得有焦点应用。",
+  "把 FAILED 与 PENDING 混为一谈。"
+ ],
+ "debug": [
+  "看日志是 Dropping ... no focused window or focused application 还是 Waiting because no window has focus。"
+ ],
+ "next": "等待状态里的 deadline 怎么算？见第 7 步。",
+ "step": "s06"
+}

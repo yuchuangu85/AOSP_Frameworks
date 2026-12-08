@@ -1,0 +1,47 @@
+{
+ "title": "原生侧记录焦点应用，并与旧应用解耦",
+ "tldr": "setFocusedApplicationLocked 在句柄变化时更新 map 并复位旧等待；设置应用本身不启动计时。",
+ "why": "这解释了「换应用会自动取消上一轮的等待」：因为复位是应用变更的副作用。也解释了为什么同一应用反复上报不会反复复位——同一指针直接返回。",
+ "concepts": [
+  {
+   "term": "reset",
+   "text": "清除 mNoFocusedWindowAnrState，不含撤销已排队的上报命令。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "setFocusedApplicationLocked(displayId, handle)",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:5869",
+   "what": "先取旧句柄做比较。"
+  },
+  {
+   "call": "sharedPointersEqual(old, new)",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:5875",
+   "what": "同一指针直接 return，连复位都不做。"
+  },
+  {
+   "call": "resetNoFocusedWindowTimeoutLocked()",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:5888",
+   "what": "应用变了，旧的等待对象已不是焦点。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mNoFocusedWindowAnrState",
+   "before": "可能存在的旧等待",
+   "after": "被清空",
+   "note": "新应用若仍无窗口，下一次目标查找会重新起算。"
+  }
+ ],
+ "threads": "输入派发线程。",
+ "pitfalls": [
+  "以为「设置焦点应用」就等于开始计时。",
+  "以为同一应用重复设置会反复复位。"
+ ],
+ "debug": [
+  "看 ALOGW/INFO 里是否出现 Resetting ANR timeouts。",
+  "确认句柄是否真的变了（同一 Activity 重复设置不会复位）。"
+ ],
+ "next": "焦点窗口走的是另一条路。见第 3 步。",
+ "step": "s02"
+}

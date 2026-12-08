@@ -1,0 +1,46 @@
+{
+ "title": "等待期间反复查找：不延长 deadline",
+ "tldr": "状态已存在时：currentTime 超过 deadline 就丢弃事件（FAILED），否则继续 PENDING。重复查找不刷新 deadline。",
+ "why": "如果每次重试都续期，等待就可能被无限拖长。当前实现把起算点钉死在第一次，保证了上界可预期；也意味着「一直在重试」并不代表还在计时。",
+ "concepts": [
+  {
+   "term": "不续期",
+   "text": "deadline 只在状态创建时计算一次。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "} else if (currentTime > mNoFocusedWindowAnrState->timeoutEndTime) {",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2486",
+   "what": "已超时 → 丢弃事件。"
+  },
+  {
+   "call": "// Already raised ANR. Drop the event",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2487",
+   "what": "注释写明 ANR 已上报。"
+  },
+  {
+   "call": "return injectionError(InputEventInjectionResult::PENDING);",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2493",
+   "what": "未超时 → 继续等待。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mPendingEvent",
+   "before": "按键",
+   "after": "超时后被释放",
+   "note": "释放与上报是两条独立路径。"
+  }
+ ],
+ "threads": "输入派发线程。",
+ "pitfalls": [
+  "以为重复查找会续期。",
+  "把「事件被丢弃」理解为「ANR 没上报」。"
+ ],
+ "debug": [
+  "对照丢弃日志与上报日志的时间先后。"
+ ],
+ "next": "中间的预警机制是什么？见第 10 步。",
+ "step": "s09"
+}

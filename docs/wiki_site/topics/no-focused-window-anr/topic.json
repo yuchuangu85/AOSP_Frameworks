@@ -1,0 +1,1641 @@
+{
+  "meta": {
+    "slug": "no-focused-window-anr",
+    "title": "No Focus ANR：有焦点应用、没有焦点窗口",
+    "subtitle": "一次按键到达时，InputDispatcher 有「焦点应用」却没有「焦点窗口」：它把事件停在 mPendingEvent、以应用配置的 dispatchingTimeout 起算等待，到期后再核对应用 token 与窗口，仍不满足就经 JNI 上报 WMS AnrController，由 WMS 做归因后转给 AMS。含窗口迟到、及时恢复、NOT_FOCUSABLE、无事件、纯触摸、无应用、焦点切换七种分支",
+    "version": "android17-release",
+    "built": "2026-12-08",
+    "git_ref": "24bc82b5d",
+    "repo": "AOSP_Frameworks",
+    "summary": "WMS 用两条独立路径更新状态：焦点应用走 InputApplicationHandle（DisplayContent.setFocusedApp → InputMonitor.setFocusedAppLw → InputManagerService.setFocusedApplication → JNI → InputDispatcher.setFocusedApplicationLocked），焦点窗口走 SurfaceControl 事务里的 input-channel token（InputMonitor.requestFocus → SurfaceFlinger.updateInputFlinger → onWindowInfosChanged/setFocusedWindow → FocusResolver 解析）。两条路径不同步，就会出现「焦点应用 A 已有、焦点窗口仍为 null」的窗口期。此时若有一个需要焦点的输入事件（按键等非 pointer 事件）进入 findFocusedWindowTargetLocked 的目标选择，且 mNoFocusedWindowAnrState 还没有值，就用当前采样时刻 currentTime 加上应用配置的 dispatchingTimeout 建立等待，事件返回 PENDING 留在 mPendingEvent。等待期间重复查找不会延长 deadline；到期由 processAnrsLocked 检查，processNoFocusedWindowAnrLocked 再核对「仍是同一个应用 token」且「该 display 仍无焦点窗口」，两个条件都成立才 onAnrLocked，把上报快照成 command 并释放 dispatcher 锁，经 NativeInputManager.notifyNoFocusedWindowAnr（JNI）→ InputManagerService → InputManagerCallback → WMS AnrController，再由 AnrController 判断未知/已停止 Activity、是否把责任转给迟到的焦点请求窗口，最后 ActivityRecord.inputDispatchingTimedOut 转给 AMS。",
+    "kicker": "AOSP · android17-release · No Focus ANR"
+  },
+  "lanes": [
+    {
+      "id": "APP",
+      "label": "应用进程 A",
+      "color": "#7bd88f"
+    },
+    {
+      "id": "WMS",
+      "label": "WMS / 窗口焦点",
+      "color": "#ffb454"
+    },
+    {
+      "id": "SF",
+      "label": "SurfaceFlinger",
+      "color": "#c792ea"
+    },
+    {
+      "id": "ID",
+      "label": "InputDispatcher",
+      "color": "#4c8dff"
+    },
+    {
+      "id": "POL",
+      "label": "Policy / AMS",
+      "color": "#33d6c0"
+    }
+  ],
+  "phases": [
+    {
+      "id": "P0",
+      "label": "两条焦点路径",
+      "hint": "应用句柄 vs 窗口 token"
+    },
+    {
+      "id": "P1",
+      "label": "事件进入目标选择",
+      "hint": "键 vs pointer"
+    },
+    {
+      "id": "P2",
+      "label": "建立等待",
+      "hint": "mNoFocusedWindowAnrState"
+    },
+    {
+      "id": "P3",
+      "label": "到期复查",
+      "hint": "processAnrsLocked"
+    },
+    {
+      "id": "P4",
+      "label": "上报与归因",
+      "hint": "JNI → WMS → AMS"
+    },
+    {
+      "id": "P5",
+      "label": "复位与恢复",
+      "hint": "reset / 重入队"
+    }
+  ],
+  "steps": [
+    {
+      "id": "s01",
+      "num": 1,
+      "phase": "P0",
+      "lane": "WMS",
+      "title": "焦点应用先行：WMS 发布 InputApplicationHandle",
+      "brief": "ActivityRecord 成为焦点应用时，DisplayContent.setFocusedApp 调用 getInputMonitor().setFocusedAppLw(newFocus)，把该 ActivityRecord 的 InputApplicationHandle 通过 InputManagerService 与 JNI 交给 InputDispatcher。这一步只发布「应用句柄」，不代表已经建立任何输入窗口焦点。",
+      "refs": [
+        {
+          "file": "base/services/core/java/com/android/server/wm/DisplayContent.java",
+          "line": 4501,
+          "symbol": "DisplayContent.setFocusedApp"
+        },
+        {
+          "file": "base/services/core/java/com/android/server/wm/InputMonitor.java",
+          "line": 530,
+          "symbol": "InputMonitor.setFocusedAppLw"
+        }
+      ]
+    },
+    {
+      "id": "s02",
+      "num": 2,
+      "phase": "P0",
+      "lane": "ID",
+      "title": "原生侧记录焦点应用，并与旧应用解耦",
+      "brief": "NativeInputManager::setFocusedApplication 取出 handle 交给 InputDispatcher::setFocusedApplicationLocked：句柄变了就更新 map 并 resetNoFocusedWindowTimeoutLocked（旧应用的等待作废），句柄没变直接返回。注意这里是「设置应用」，本身不会启动 no-focused-window 计时。",
+      "refs": [
+        {
+          "file": "base/services/core/jni/com_android_server_input_InputManagerService.cpp",
+          "line": 1500,
+          "symbol": "NativeInputManager::setFocusedApplication"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 5869,
+          "symbol": "InputDispatcher::setFocusedApplicationLocked"
+        }
+      ]
+    },
+    {
+      "id": "s03",
+      "num": 3,
+      "phase": "P0",
+      "lane": "WMS",
+      "title": "焦点窗口走另一条路：SurfaceControl 事务里的 input token",
+      "brief": "窗口焦点不是随「焦点应用」一起更新，而是 InputMonitor.requestFocus 把 input-channel token 写进 displays 的 SurfaceControl 事务（mInputFocus、mInputFocusRequestTimeMillis 只是 WMS 侧的请求记录）。SurfaceFlinger 的 BackgroundExecutor 回投 window info 与 focus request 后才可能真正生效。",
+      "refs": [
+        {
+          "file": "base/services/core/java/com/android/server/wm/InputMonitor.java",
+          "line": 517,
+          "symbol": "InputMonitor.requestFocus"
+        },
+        {
+          "file": "native/services/surfaceflinger/SurfaceFlinger.cpp",
+          "line": 4836,
+          "symbol": "SurfaceFlinger::updateInputFlinger"
+        }
+      ]
+    },
+    {
+      "id": "s04",
+      "num": 4,
+      "phase": "P0",
+      "lane": "ID",
+      "title": "FocusResolver 判定：token 只是请求，窗口要「合格」",
+      "brief": "InputDispatcher.setFocusedWindow / onWindowInfosChanged 把请求交给 FocusResolver：token 对应的一批 native 窗口里，至少一个可见、且匹配的窗口都可聚焦，才授予焦点；否则请求存为 pending。窗口尚未创建、NOT_FOCUSABLE 或不可见，都会让「焦点应用已有、焦点窗口仍空」持续存在。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 7247,
+          "symbol": "InputDispatcher::setFocusedWindow"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 7373,
+          "symbol": "InputDispatcher::onWindowInfosChanged"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/FocusResolver.cpp",
+          "line": 170,
+          "symbol": "FocusResolver::isTokenFocusable"
+        }
+      ]
+    },
+    {
+      "id": "s05",
+      "num": 5,
+      "phase": "P1",
+      "lane": "APP",
+      "title": "一次按键到达，进入目标选择",
+      "brief": "只有真正进入「目标选择」的事件才可能触发这一路等待。dispatchKeyLocked 在派发前做目标识别，调用 findFocusedWindowTargetLocked；此前若被 policy 拦截或丢弃，根本不会走到这里。pointer 事件走命中测试分支，与本计时无关。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2030,
+          "symbol": "dispatchKeyLocked → findFocusedWindowTargetLocked"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2194,
+          "symbol": "findFocusedWindowTargetLocked (pointer 分支)"
+        }
+      ]
+    },
+    {
+      "id": "s06",
+      "num": 6,
+      "phase": "P2",
+      "lane": "ID",
+      "title": "两个句柄：应用在、窗口不在，建立等待",
+      "brief": "在 findFocusedWindowTargetLocked 里先取该 display 的 focusedWindowHandle 与 focusedApplicationHandle。若两者都为空 → 直接 FAILED 丢弃（不会创建等待状态）；若窗口为空而应用句柄非空，且 mNoFocusedWindowAnrState 还没有值，就进入「启动 ANR 计时」分支。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2444,
+          "symbol": "findFocusedWindowTargetLocked / 句柄取值"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2451,
+          "symbol": "两个句柄都为空 → FAILED"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2469,
+          "symbol": "窗口空 + 应用非空"
+        }
+      ]
+    },
+    {
+      "id": "s07",
+      "num": 7,
+      "phase": "P2",
+      "lane": "ID",
+      "title": "deadline = 采样时刻 + 应用 dispatchingTimeout",
+      "brief": "timeout 取自 focusedApplicationHandle->getDispatchingTimeout(DEFAULT_INPUT_DISPATCHING_TIMEOUT)，即应用配置值，缺省常量只作兜底。deadline 用本轮 dispatchOnceInnerLocked 里采样的 currentTime 计算，不是 entry.eventTime，也不是应用启动/onResume/首帧时间。状态同时保存 eventTime（仅诊断）、应用句柄、displayId 与 duration。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 1207,
+          "symbol": "dispatchOnceInnerLocked / currentTime = now()"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2472,
+          "symbol": "getDispatchingTimeout + currentTime + timeout"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2475,
+          "symbol": "构造 NoFocusedWindowAnrState"
+        }
+      ]
+    },
+    {
+      "id": "s08",
+      "num": 8,
+      "phase": "P2",
+      "lane": "ID",
+      "title": "返回 PENDING：事件留在 mPendingEvent，等待下次唤醒",
+      "brief": "返回 InputEventInjectionResult::PENDING，dispatchKeyLocked 得到「未完成」，于是 mPendingEvent 保留不动，Looper 以 nextWakeupTime = min(原值, timeoutEndTime) 唤醒。这是「选择/投递应用目标前的等待」，不是应用没 ACK 的那类超时。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2484,
+          "symbol": "nextWakeupTime = min(..., timeoutEndTime)"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2485,
+          "symbol": "return PENDING"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 1355,
+          "symbol": "releasePendingEventLocked（done 才释放）"
+        }
+      ]
+    },
+    {
+      "id": "s09",
+      "num": 9,
+      "phase": "P2",
+      "lane": "ID",
+      "title": "等待期间反复查找：不延长 deadline",
+      "brief": "每次唤醒重新进入目标选择时，若状态已存在：currentTime > timeoutEndTime 就丢弃事件（FAILED，记日志「Dropping ... because there is no focused window」），否则继续 PENDING。重复查找不会刷新 deadline——状态只记录一次起算时刻。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2486,
+          "symbol": "已超时则丢弃事件"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2491,
+          "symbol": "仍在等待 → PENDING"
+        }
+      ]
+    },
+    {
+      "id": "s10",
+      "num": 10,
+      "phase": "P2",
+      "lane": "ID",
+      "title": "可选 pre-ANR 预警：feature flag 控制，且不改 deadline",
+      "brief": "processPreAnrsLocked 只在 mAnrWarningCallbackInputDispatcherEnabled（由 enable_anr_warning_callback_input_dispatcher 生成）为真时跑，调度点是 deadline - max(timeoutDuration/2, DEFAULT_PRE_ANR_TIMEOUT_WINDOW × HW multiplier)。5000 ms、multiplier=1 时是起算后 2500 ms。它不取消、不延长正式 ANR，也不等于弹窗；关闭它不影响 processAnrsLocked。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 1120,
+          "symbol": "processPreAnrsLocked"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 1071,
+          "symbol": "processNoFocusedWindowPreAnrLocked"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.h",
+          "line": 1031,
+          "symbol": "mAnrWarningCallbackInputDispatcherEnabled"
+        }
+      ]
+    },
+    {
+      "id": "s11",
+      "num": 11,
+      "phase": "P3",
+      "lane": "ID",
+      "title": "到期检查：processAnrsLocked 独立于预警开关",
+      "brief": "dispatchOnce 的每轮循环都把 processPreAnrsLocked 与 processAnrsLocked 各自评估一遍。processAnrsLocked 里 currentTime >= mNoFocusedWindowAnrState->timeoutEndTime 时调用 processNoFocusedWindowAnrLocked，然后 resetNoFocusedWindowTimeoutLocked() 并 return LLONG_MIN（立刻重排唤醒）。这里的清除是收尾，不代表没上报。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 1004,
+          "symbol": "dispatchOnceInnerLocked / 两个检查"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 1143,
+          "symbol": "processAnrsLocked"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 1147,
+          "symbol": "到期 → 处理并 reset"
+        }
+      ]
+    },
+    {
+      "id": "s12",
+      "num": 12,
+      "phase": "P3",
+      "lane": "ID",
+      "title": "原生终检：应用 token 仍是同一个，窗口仍然为空",
+      "brief": "processNoFocusedWindowAnrLocked 再取 mAwaitedApplicationDisplayId 上的焦点应用，比较的是 applicationToken 身份；不一致说明「不该再等它」，只记日志返回。再取该 display 的焦点窗口，非空则说明窗口回来了，同样返回。两个条件都仍成立，才 onAnrLocked。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 1034,
+          "symbol": "processNoFocusedWindowAnrLocked"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 1042,
+          "symbol": "token 身份比较"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 1046,
+          "symbol": "焦点窗口非空 → 不需要 ANR"
+        }
+      ]
+    },
+    {
+      "id": "s13",
+      "num": 13,
+      "phase": "P4",
+      "lane": "ID",
+      "title": "onAnrLocked：快照成 command，先放锁再回调",
+      "brief": "onAnrLocked（application 句柄重载，不是连接 ACK 那个重载）把应用、事件 id、原始 eventTime 与配置的 duration 装进回调命令；命令执行时才释放 dispatcher 锁并调 policy，避免持锁进入 system_server。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 6835,
+          "symbol": "InputDispatcher::onAnrLocked"
+        }
+      ]
+    },
+    {
+      "id": "s14",
+      "num": 14,
+      "phase": "P4",
+      "lane": "POL",
+      "title": "JNI 进入 InputManagerService，构造 TimeoutRecord",
+      "brief": "NativeInputManager::notifyNoFocusedWindowAnr 用 CallVoidMethod 回到 Java，不是 Binder 调应用、也不是应用主线程处理；InputManagerService.notifyNoFocusedWindowAnr 生成 TimeoutRecord（reason 标准化为「Application does not have a focused window」），includeAnrInfo 只影响记录是否充实，不影响是否转发。",
+      "refs": [
+        {
+          "file": "base/services/core/jni/com_android_server_input_InputManagerService.cpp",
+          "line": 1335,
+          "symbol": "NativeInputManager::notifyNoFocusedWindowAnr"
+        },
+        {
+          "file": "base/services/core/java/com/android/server/input/InputManagerService.java",
+          "line": 2654,
+          "symbol": "InputManagerService.notifyNoFocusedWindowAnr"
+        }
+      ]
+    },
+    {
+      "id": "s15",
+      "num": 15,
+      "phase": "P4",
+      "lane": "WMS",
+      "title": "WMS 收到：AnrController 自查归因",
+      "brief": "InputManagerCallback.notifyNoFocusedWindowAnr 转给 AnrController.notifyAppUnresponsive。这里保留 WMS 全局锁，先 forTokenLocked 找 ActivityRecord：未知或 mAppStopped 直接丢弃；再判断 WMS 自己挂起的焦点请求是否已经等够该 Activity 的 dispatchingTimeout，足够就把责任转向那个目标窗口（它未必属于被等待的应用）。",
+      "refs": [
+        {
+          "file": "base/services/core/java/com/android/server/wm/InputManagerCallback.java",
+          "line": 105,
+          "symbol": "InputManagerCallback.notifyNoFocusedWindowAnr"
+        },
+        {
+          "file": "base/services/core/java/com/android/server/wm/AnrController.java",
+          "line": 74,
+          "symbol": "AnrController.notifyAppUnresponsive"
+        },
+        {
+          "file": "base/services/core/java/com/android/server/wm/AnrController.java",
+          "line": 88,
+          "symbol": "forTokenLocked / mAppStopped 过滤"
+        }
+      ]
+    },
+    {
+      "id": "s16",
+      "num": 16,
+      "phase": "P4",
+      "lane": "POL",
+      "title": "转给 AMS：ActivityRecord.inputDispatchingTimedOut",
+      "brief": "非「迟到焦点请求」分支把 ActivityRecord 记入 mUnresponsiveAppByDisplay（用于后续焦点恢复）并调用 ActivityRecord.inputDispatchingTimedOut：普通无焦点路径下可用 INVALID_PID，优先归因到该 ActivityRecord 的进程；再经 AnrHelper::appNotResponding，AMS 仍有调试器、instrumentation 等前置判断。",
+      "refs": [
+        {
+          "file": "base/services/core/java/com/android/server/wm/ActivityRecord.java",
+          "line": 6819,
+          "symbol": "ActivityRecord.inputDispatchingTimedOut"
+        },
+        {
+          "file": "base/services/core/java/com/android/server/am/ActivityManagerService.java",
+          "line": 19338,
+          "symbol": "AnrHelper::appNotResponding"
+        }
+      ]
+    },
+    {
+      "id": "s17",
+      "num": 17,
+      "phase": "P5",
+      "lane": "ID",
+      "title": "复位入口：真正找到焦点窗口",
+      "brief": "findFocusedWindowTargetLocked 一旦拿到非空 focusedWindowHandle，就在注入校验、暂停检查、前序事件检查之前先 resetNoFocusedWindowTimeoutLocked()。复位清掉的是整个状态（含「只预警一次」的标记）。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2497,
+          "symbol": "找到焦点窗口 → reset"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2374,
+          "symbol": "resetNoFocusedWindowTimeoutLocked"
+        }
+      ]
+    },
+    {
+      "id": "s18",
+      "num": 18,
+      "phase": "P5",
+      "lane": "ID",
+      "title": "复位入口：焦点解析成功 / 应用变更 / 解冻 / 全清",
+      "brief": "onFocusChangedLocked 在 changes.newFocus 非空时复位；setFocusedApplicationLocked 在应用句柄变化时复位（旧的等待对象已不是焦点）；setInputDispatchMode 解冻时复位，禁用走 resetAndDropEverythingLocked（同时清 mAnrTracker 与 mTouchStates）。指针按下触发的 BLOCKED 裁剪本身不调用复位。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 7279,
+          "symbol": "onFocusChangedLocked"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 5886,
+          "symbol": "setFocusedApplicationLocked 末尾 reset"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 5964,
+          "symbol": "setInputDispatchMode / 解冻复位"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 6266,
+          "symbol": "resetAndDropEverythingLocked"
+        }
+      ]
+    },
+    {
+      "id": "s19",
+      "num": 19,
+      "phase": "P5",
+      "lane": "ID",
+      "title": "清计时 ≠ 丢事件：enqueueFocusEventLocked 把按键放回队头",
+      "brief": "焦点变化时若 mPendingEvent 非空，enqueueFocusEventLocked 把它重新排到队首，使原按键有机会按新的焦点状态重新查找目标。切换应用场景里，A 的等待被清除，但事件并没有被丢弃；触摸触发的 BLOCKED 裁剪是另一分支（需要 mNextUnblockedEvent），不能从「焦点应用变了」推断。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 1794,
+          "symbol": "enqueueFocusEventLocked"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 1311,
+          "symbol": "dispatchKeyLocked / BLOCKED 裁剪"
+        }
+      ]
+    },
+    {
+      "id": "s20",
+      "num": 20,
+      "phase": "P5",
+      "lane": "WMS",
+      "title": "焦点恢复：按 display 找回被记的不响应应用",
+      "brief": "上报若走了 ActivityRecord 分支，AnrController.onFocusChanged 会在新焦点窗口所在 display 查到记录的应用；只有新焦点窗口确实属于那个应用，才继续恢复流程。inputDispatchingResumed 会请求关掉该进程的 ANR 对话框——这不代表之前的超时没发生。",
+      "refs": [
+        {
+          "file": "base/services/core/java/com/android/server/wm/AnrController.java",
+          "line": 374,
+          "symbol": "AnrController.onFocusChanged"
+        },
+        {
+          "file": "base/services/core/java/com/android/server/am/ActivityManagerService.java",
+          "line": 18469,
+          "symbol": "ActivityManagerInternal.inputDispatchingResumed"
+        }
+      ]
+    },
+    {
+      "id": "s21",
+      "num": 21,
+      "phase": "P1",
+      "lane": "ID",
+      "title": "不触发这一路计时的情形（对照）",
+      "brief": "没有进入目标选择的事件（无键盘事件）→ 不建等待；pointer 触摸按坐标命中可触摸窗口，不用 focusedWindow；焦点应用与焦点窗口都为空 → findFocusedWindowTargetLocked 直接 FAILED 丢弃。可见但 NOT_FOCUSABLE 的窗口能接触摸，却不能承接需要焦点的按键。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2194,
+          "symbol": "pointer 走命中测试"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 2451,
+          "symbol": "无应用无窗口 → FAILED"
+        },
+        {
+          "file": "native/services/inputflinger/dispatcher/FocusResolver.cpp",
+          "line": 170,
+          "symbol": "isTokenFocusable / NOT_FOCUSABLE"
+        }
+      ]
+    },
+    {
+      "id": "s22",
+      "num": 22,
+      "phase": "P0",
+      "lane": "WMS",
+      "title": "超时配置：默认 5000 ms，但以应用配置为准",
+      "brief": "原生兜底 DEFAULT_INPUT_DISPATCHING_TIMEOUT 来自 UNMULTIPLIED_DEFAULT_DISPATCHING_TIMEOUT_MILLIS × 硬件 multiplier；应用句柄带 token 时用该应用配置的 dispatchingTimeoutMillis（ActivityRecord.setProcess 写入，ActivityRecord.getInputApplicationHandle 带出）。instrumentation/wrapper 场景可改成别的值（本仓库那条为 60000 ms）。修改配置不会就地延长已经建立的 deadline。",
+      "refs": [
+        {
+          "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+          "line": 125,
+          "symbol": "DEFAULT_INPUT_DISPATCHING_TIMEOUT"
+        },
+        {
+          "file": "native/libs/input/android/os/IInputConstants.aidl",
+          "line": 23,
+          "symbol": "UNMULTIPLIED_DEFAULT_DISPATCHING_TIMEOUT_MILLIS"
+        },
+        {
+          "file": "base/services/core/java/com/android/server/wm/ActivityRecord.java",
+          "line": 2150,
+          "symbol": "ActivityRecord.getInputApplicationHandle"
+        }
+      ]
+    }
+  ],
+  "p0": [
+    {
+      "id": "ffwt",
+      "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+      "sig": "InputDispatcher::findFocusedWindowTargetLocked",
+      "symbol": "findFocusedWindowTargetLocked",
+      "start": 2442,
+      "end": 2531,
+      "hint": 2442,
+      "why": "这条链路唯一的起点：有焦点应用、没有焦点窗口时，在这里建立等待并返回 PENDING。"
+    },
+    {
+      "id": "nfw-anr",
+      "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+      "sig": "void InputDispatcher::processNoFocusedWindowAnrLocked",
+      "symbol": "processNoFocusedWindowAnrLocked",
+      "start": 1034,
+      "end": 1055,
+      "hint": 1034,
+      "why": "到期后的原生终检：应用 token 变了或窗口回来，都不上报。"
+    },
+    {
+      "id": "reset",
+      "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+      "sig": "void InputDispatcher::resetNoFocusedWindowTimeoutLocked",
+      "symbol": "resetNoFocusedWindowTimeoutLocked",
+      "start": 2374,
+      "end": 2377,
+      "hint": 2374,
+      "why": "所有复位路径的汇合点；清除计时不等于取消已排入的回调命令。"
+    },
+    {
+      "id": "setfocusedapp",
+      "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+      "sig": "void InputDispatcher::setFocusedApplicationLocked",
+      "symbol": "setFocusedApplicationLocked",
+      "start": 5869,
+      "end": 5889,
+      "hint": 5869,
+      "why": "焦点应用路径的落点：句柄变化即复位旧等待，但设置应用本身不启动计时。"
+    },
+    {
+      "id": "anrcontroller",
+      "file": "base/services/core/java/com/android/server/wm/AnrController.java",
+      "sig": "void notifyAppUnresponsive(InputApplicationHandle applicationHandle",
+      "symbol": "notifyAppUnresponsive",
+      "start": 74,
+      "end": 139,
+      "hint": 74,
+      "why": "WMS 侧归因：未知/已停止即丢弃，迟到的焦点请求可以把责任转给目标窗口。"
+    },
+    {
+      "id": "onfocuschanged",
+      "file": "base/services/core/java/com/android/server/wm/AnrController.java",
+      "sig": "void onFocusChanged(WindowState newFocus)",
+      "symbol": "onFocusChanged",
+      "start": 374,
+      "end": 384,
+      "hint": 374,
+      "why": "焦点恢复入口：按 display 找回被记为不响应的应用，且要求新焦点属于它。"
+    }
+  ],
+  "classes": [
+    {
+      "name": "ActivityRecord",
+      "file": "base/services/core/java/com/android/server/wm/ActivityRecord.java",
+      "tier": 0,
+      "side": "WMS",
+      "role": "WMS 侧的 Activity 身份：携带配置的输入超时，是应用句柄的来源",
+      "members": [
+        "getInputApplicationHandle",
+        "setProcess",
+        "inputDispatchingTimedOut",
+        "getWaitingHistoryRecordLocked"
+      ],
+      "fields": [
+        "mAppStopped",
+        "info",
+        "mDisplayContent"
+      ]
+    },
+    {
+      "name": "InputMonitor",
+      "file": "base/services/core/java/com/android/server/wm/InputMonitor.java",
+      "tier": 0,
+      "side": "WMS",
+      "role": "两个方向的中转：发布焦点应用句柄、把焦点窗口写进 input 事务",
+      "members": [
+        "setFocusedAppLw",
+        "requestFocus",
+        "updateInputFocusRequest"
+      ],
+      "fields": [
+        "mInputFocus",
+        "mInputFocusRequestTimeMillis"
+      ]
+    },
+    {
+      "name": "AnrController",
+      "file": "base/services/core/java/com/android/server/wm/AnrController.java",
+      "tier": 0,
+      "side": "WMS",
+      "role": "WMS 侧 ANR 归因与恢复：过滤、判断迟到焦点请求、转 AMS",
+      "members": [
+        "notifyAppUnresponsive",
+        "notifyWindowUnresponsive",
+        "onFocusChanged",
+        "notifyPreAppUnresponsive"
+      ],
+      "fields": [
+        "mUnresponsiveAppByDisplay"
+      ]
+    },
+    {
+      "name": "SurfaceFlinger",
+      "file": "native/services/surfaceflinger/SurfaceFlinger.cpp",
+      "tier": 1,
+      "side": "SF",
+      "role": "执行 input 事务，回投 window info 与 focus request",
+      "members": [
+        "updateInputFlinger"
+      ],
+      "fields": []
+    },
+    {
+      "name": "FocusResolver",
+      "file": "native/services/inputflinger/dispatcher/FocusResolver.cpp",
+      "tier": 1,
+      "side": "RT",
+      "role": "原生焦点解析：请求转成 token 是否「合格」的判定",
+      "members": [
+        "setFocusedWindow",
+        "setInputWindows",
+        "isTokenFocusable"
+      ],
+      "fields": [
+        "mFocusedWindowRequest"
+      ]
+    },
+    {
+      "name": "InputDispatcher",
+      "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+      "tier": 2,
+      "side": "RT",
+      "role": "本页主线：等待状态、deadline、到期复查与上报",
+      "members": [
+        "findFocusedWindowTargetLocked",
+        "processNoFocusedWindowAnrLocked",
+        "processAnrsLocked",
+        "resetNoFocusedWindowTimeoutLocked",
+        "onAnrLocked",
+        "enqueueFocusEventLocked"
+      ],
+      "fields": [
+        "mNoFocusedWindowAnrState",
+        "mAwaitedApplicationDisplayId",
+        "mPendingEvent",
+        "mFocusedApplicationHandlesByDisplay",
+        "mAnrWarningCallbackInputDispatcherEnabled"
+      ]
+    },
+    {
+      "name": "NativeInputManager",
+      "file": "base/services/core/jni/com_android_server_input_InputManagerService.cpp",
+      "tier": 3,
+      "side": "RT",
+      "role": "JNI 边界：焦点应用与超时上报在此进入/离开 Java",
+      "members": [
+        "setFocusedApplication",
+        "notifyNoFocusedWindowAnr"
+      ],
+      "fields": []
+    },
+    {
+      "name": "InputManagerService",
+      "file": "base/services/core/java/com/android/server/input/InputManagerService.java",
+      "tier": 3,
+      "side": "WMS",
+      "role": "system_server 侧输入服务：构造 TimeoutRecord 并回调 WMS",
+      "members": [
+        "setFocusedApplication",
+        "notifyNoFocusedWindowAnr"
+      ],
+      "fields": []
+    }
+  ],
+  "sequence": [
+    {
+      "step": "s01",
+      "from": "WMS",
+      "to": "ID",
+      "label": "setFocusedApplication(displayId, handle)",
+      "kind": "binder"
+    },
+    {
+      "step": "s02",
+      "from": "ID",
+      "to": "ID",
+      "label": "更新 map；句柄变了 → reset",
+      "kind": "call"
+    },
+    {
+      "step": "s03",
+      "from": "WMS",
+      "to": "SF",
+      "label": "input 事务：requestFocus(token)",
+      "kind": "binder"
+    },
+    {
+      "step": "s04",
+      "from": "SF",
+      "to": "ID",
+      "label": "onWindowInfosChanged → FocusResolver",
+      "kind": "callback"
+    },
+    {
+      "step": "s04",
+      "from": "ID",
+      "to": "ID",
+      "label": "isTokenFocusable：无窗口/不可聚焦 → 仍无焦点",
+      "kind": "call"
+    },
+    {
+      "step": "s05",
+      "from": "ID",
+      "to": "ID",
+      "label": "dispatchKeyLocked → 目标选择",
+      "kind": "call"
+    },
+    {
+      "step": "s06",
+      "from": "ID",
+      "to": "ID",
+      "label": "应用句柄≠null，窗口==null",
+      "kind": "call"
+    },
+    {
+      "step": "s07",
+      "from": "ID",
+      "to": "ID",
+      "label": "deadline = currentTime + timeout",
+      "kind": "call"
+    },
+    {
+      "step": "s08",
+      "from": "ID",
+      "to": "ID",
+      "label": "PENDING，事件留在 mPendingEvent",
+      "kind": "call"
+    },
+    {
+      "step": "s10",
+      "from": "ID",
+      "to": "POL",
+      "label": "（可选）pre-ANR 预警",
+      "kind": "oneway"
+    },
+    {
+      "step": "s11",
+      "from": "ID",
+      "to": "ID",
+      "label": "processAnrsLocked：到期检查",
+      "kind": "call"
+    },
+    {
+      "step": "s12",
+      "from": "ID",
+      "to": "ID",
+      "label": "token 仍同 && 窗口仍空",
+      "kind": "call"
+    },
+    {
+      "step": "s13",
+      "from": "ID",
+      "to": "ID",
+      "label": "onAnrLocked：快照成 command",
+      "kind": "call"
+    },
+    {
+      "step": "s14",
+      "from": "ID",
+      "to": "WMS",
+      "label": "JNI notifyNoFocusedWindowAnr",
+      "kind": "callback"
+    },
+    {
+      "step": "s15",
+      "from": "WMS",
+      "to": "WMS",
+      "label": "AnrController：过滤 + 归因",
+      "kind": "call"
+    },
+    {
+      "step": "s16",
+      "from": "WMS",
+      "to": "POL",
+      "label": "inputDispatchingTimedOut → AMS",
+      "kind": "binder"
+    },
+    {
+      "step": "s17",
+      "from": "ID",
+      "to": "ID",
+      "label": "有焦点窗口 → reset",
+      "kind": "callback"
+    },
+    {
+      "step": "s19",
+      "from": "ID",
+      "to": "ID",
+      "label": "enqueueFocusEventLocked 重入队",
+      "kind": "callback"
+    },
+    {
+      "step": "s20",
+      "from": "WMS",
+      "to": "WMS",
+      "label": "onFocusChanged：按 display 恢复",
+      "kind": "call"
+    }
+  ],
+  "cls": [],
+  "diagrams": {},
+  "pitfalls": [
+    {
+      "case": "把「焦点应用」当成「焦点窗口」",
+      "behavior": "WMS 的焦点请求与 FocusResolver 的授予是两件事；mInputFocus 非空只说明 WMS 发过请求",
+      "ref": "InputMonitor.java:517 / FocusResolver.cpp:170"
+    },
+    {
+      "case": "用事件时间戳或应用启动时间算 deadline",
+      "behavior": "deadline 只用本轮采样 currentTime（now()）+ 应用 dispatchingTimeout；entry.eventTime 仅诊断",
+      "ref": "InputDispatcher.cpp:1207 / 2474"
+    },
+    {
+      "case": "以为每次重新查找会续期",
+      "behavior": "等待状态只建一次；deadline 内重复进入都只返回 PENDING，不刷新",
+      "ref": "InputDispatcher.cpp:2486-2493"
+    },
+    {
+      "case": "把「清除计时」当成「丢弃事件」",
+      "behavior": "reset 只清状态；enqueueFocusEventLocked 会把 mPendingEvent 放回队头重试",
+      "ref": "InputDispatcher.cpp:1794-1801 / 2374"
+    },
+    {
+      "case": "把这一路和「应用没 ACK」混为一谈",
+      "behavior": "本路径是选择/投递目标前的等待（PENDING），不是 delivered-event 等待 ACK 的超时",
+      "ref": "InputDispatcher.cpp:2485 / 1355"
+    },
+    {
+      "case": "以为上报就一定会弹 ANR 对话框",
+      "behavior": "WMS 丢弃未知/已停止 Activity；迟到焦点请求可转责；AMS 还有调试器/instrumentation 等前置判断",
+      "ref": "AnrController.java:88-97 / ActivityManagerService.java:19338"
+    },
+    {
+      "case": "给 notifyAppUnresponsive 强加 RESUMED 前提",
+      "behavior": "实际判据是 mAppStopped；inputDispatchingResumed 是事后恢复通知",
+      "ref": "AnrController.java:93 / ActivityManagerService.java:18469"
+    },
+    {
+      "case": "以为每个触摸都会取消计时",
+      "behavior": "指针按下触发的 BLOCKED 裁剪不调用 reset，需真正发生焦点/应用变更或解冻等事件",
+      "ref": "InputDispatcher.cpp:1311 / 1380-1402"
+    },
+    {
+      "case": "以为关掉 pre-ANR 开关就能关掉 ANR",
+      "behavior": "flag 只控制预警路径；processAnrsLocked 独立执行",
+      "ref": "InputDispatcher.cpp:1031 / 1143"
+    },
+    {
+      "case": "用旧的 mAwaitedFocusedApplication / mNoFocusedWindowTimeoutTime",
+      "behavior": "当前实现是 mNoFocusedWindowAnrState（含 token 复查与预警标记）",
+      "ref": "InputDispatcher.cpp:2469-2485"
+    },
+    {
+      "case": "把 5000 ms 当成硬件无关常量",
+      "behavior": "默认值要乘硬件 multiplier；应用可配置；instrumentation 场景本仓库为 60000 ms",
+      "ref": "IInputConstants.aidl:23 / ActivityTaskManagerService.java:345"
+    },
+    {
+      "case": "Java 侧 setFocusedApplication(null) 会清掉原生 map",
+      "behavior": "JNI 对 null 句柄提前返回，不要据此推断原生状态被清理",
+      "ref": "com_android_server_input_InputManagerService.cpp:1500"
+    }
+  ],
+  "facts": [
+    "<b>两条路径不同步是根因</b>：焦点应用经 InputApplicationHandle 快速更新，焦点窗口要等 SurfaceControl 事务回投并由 FocusResolver 判定合格，其间就有「有应用、没窗口」的窗口期。",
+    "<b>计时只由「事件进入目标选择」启动</b>：没有按键到达就永远不会建 mNoFocusedWindowAnrState，应用启动慢本身不构成这条 ANR。",
+    "<b>deadline 快照一次</b>：currentTime + 应用 dispatchingTimeout，之后重复查找不续期，改配置也不延后已建立的 deadline。",
+    "<b>到期是「复查」而非「再等」</b>：token 变了或窗口回来了都不上报，两个条件同时成立才 onAnrLocked。",
+    "<b>上报只是把责任交给 policy</b>：原生只负责发现与上报，丢弃、转责、弹窗、杀进程都由 WMS/AMS 依当时状态决定。",
+    "<b>可见 ≠ 可聚焦</b>：NOT_FOCUSABLE 的窗口能接触摸、不能承接需要焦点的按键，这也是「屏幕有画面却报 ANR」的常见来源。"
+  ],
+  "glossary": [
+    {
+      "term": "mNoFocusedWindowAnrState",
+      "text": "原生等待状态的唯一持有者：eventTime、timeoutEndTime、应用句柄、事件 id、duration。"
+    },
+    {
+      "term": "mPendingEvent",
+      "text": "因 PENDING 而保留的待分发事件；done 为真才释放。"
+    },
+    {
+      "term": "InputApplicationHandle",
+      "text": "应用级输入句柄，携带 applicationToken 与配置的 dispatchingTimeout。"
+    },
+    {
+      "term": "applicationToken",
+      "text": "应用身份 token；到期复查比较它，而不是句柄指针。"
+    },
+    {
+      "term": "FocusResolver",
+      "text": "原生焦点解析器：把 focus request 与 window info 匹配，判定 token 是否可聚焦。"
+    },
+    {
+      "term": "NOT_FOCUSABLE",
+      "text": "窗口输入配置：可见可触摸，但不接受焦点。"
+    },
+    {
+      "term": "PENDING",
+      "text": "目标未定/需等待，事件未派发出去，保留在 mPendingEvent。"
+    },
+    {
+      "term": "pre-ANR",
+      "text": "打点：deadline - max(timeout/2, 2000ms × multiplier)，仅 feature flag 开启时通知 policy。"
+    },
+    {
+      "term": "TimeoutRecord",
+      "text": "Java 侧超时记录，reason 标准化为 Application does not have a focused window。"
+    },
+    {
+      "term": "mInputFocusRequestTimeMillis",
+      "text": "WMS 发出焦点请求的时刻，用于判断迟到焦点请求能否转责。"
+    },
+    {
+      "term": "INVALID_PID",
+      "text": "inputDispatchingTimedOut 的窗口 pid 入参，普通路径允许归因到 ActivityRecord 自身进程。"
+    },
+    {
+      "term": "HW multiplier",
+      "text": "硬件超时倍率，作用于默认 dispatchingTimeout 与 pre-ANR lead window。"
+    }
+  ],
+  "scenario": {
+    "title": "一次按键遇到「有应用、没窗口」",
+    "events": [
+      {
+        "t": "0 ms",
+        "l": "WMS 把 A 设为焦点应用",
+        "d": "InputApplicationHandle 已进原生 map，但还没有焦点窗口"
+      },
+      {
+        "t": "1000 ms",
+        "l": "按键到达 → PENDING",
+        "d": "deadline = 1000 + 5000 = 6000 ms，事件停在 mPendingEvent"
+      },
+      {
+        "t": "3500 ms",
+        "l": "（可选）pre-ANR 预警",
+        "d": "截止前 2500 ms，feature flag 开启时通知 policy"
+      },
+      {
+        "t": "6000 ms",
+        "l": "到期复查 → 上报",
+        "d": "token 仍是 A、窗口仍为空 → onAnrLocked → JNI → AnrController"
+      },
+      {
+        "t": "6450 ms",
+        "l": "policy 处理",
+        "d": "过滤/归因；非转责分支 → ActivityRecord.inputDispatchingTimedOut → AMS"
+      }
+    ]
+  },
+  "learningPath": [
+    {
+      "t": "5 分钟",
+      "g": "读 s01-s05",
+      "r": "弄清「焦点应用」和「焦点窗口」为什么不同步"
+    },
+    {
+      "t": "15 分钟",
+      "g": "读 s06-s12",
+      "r": "掌握 deadline 怎么来、PENDING 意味着什么、到期复查查什么"
+    },
+    {
+      "t": "30 分钟",
+      "g": "读 s13-s20 + 降级与坑",
+      "r": "理解上报与归因，避免「一上报就弹窗」的误解"
+    },
+    {
+      "t": "半天",
+      "g": "代码逐行 + docs/Model 原文",
+      "r": "对照 findFocusedWindowTargetLocked / processNoFocusedWindowAnrLocked 逐行与七种场景模型"
+    }
+  ],
+  "cards": [
+    {
+      "fn": "InputDispatcher::findFocusedWindowTargetLocked",
+      "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+      "line": 2442,
+      "size": 90,
+      "thread": "输入派发线程",
+      "lock": "已持 mInboundQueueLock",
+      "purpose": "目标选择；无窗口有应用时建立等待并返回 PENDING。",
+      "risk": "误把它当成「等 ACK」会错判根因。",
+      "status": "card"
+    },
+    {
+      "fn": "InputDispatcher::processNoFocusedWindowAnrLocked",
+      "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+      "line": 1034,
+      "size": 22,
+      "thread": "输入派发线程",
+      "lock": "持有 dispatcher 锁",
+      "purpose": "到期终检并上报。",
+      "risk": "拿旧字段/旧语义判断会看错条件。",
+      "status": "card"
+    },
+    {
+      "fn": "AnrController.notifyAppUnresponsive",
+      "file": "base/services/core/java/com/android/server/wm/AnrController.java",
+      "line": 74,
+      "size": 66,
+      "thread": "调用方（system_server）",
+      "lock": "mService.mGlobalLock",
+      "purpose": "过滤未知/停止 Activity、判定迟到焦点请求、转 AMS 或窗口。",
+      "risk": "假定 RESUMED 前提或假定必弹窗。",
+      "status": "card"
+    },
+    {
+      "fn": "InputDispatcher::resetNoFocusedWindowTimeoutLocked",
+      "file": "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+      "line": 2374,
+      "size": 4,
+      "thread": "输入派发线程",
+      "lock": "dispatcher 锁",
+      "purpose": "清等待状态。",
+      "risk": "以为它会撤销已排入的回调命令。",
+      "status": "card"
+    }
+  ],
+  "extendDepth": "tab-fixed",
+  "architecture": {
+    "width": 1240,
+    "height": 600,
+    "groups": [
+      {
+        "id": "app",
+        "label": "应用进程 A",
+        "x": 20,
+        "y": 150,
+        "w": 240,
+        "h": 300,
+        "color": "#7bd88f"
+      },
+      {
+        "id": "sys",
+        "label": "system_server",
+        "x": 310,
+        "y": 40,
+        "w": 600,
+        "h": 520,
+        "color": "#ffb454"
+      },
+      {
+        "id": "sfg",
+        "label": "surfaceflinger",
+        "x": 950,
+        "y": 40,
+        "w": 270,
+        "h": 190,
+        "color": "#c792ea"
+      },
+      {
+        "id": "idisp",
+        "label": "InputDispatcher（native，inputflinger）",
+        "x": 950,
+        "y": 260,
+        "w": 270,
+        "h": 300,
+        "color": "#4c8dff"
+      }
+    ],
+    "boxes": [
+      {
+        "id": "view",
+        "group": "app",
+        "label": "Window / View",
+        "sub": "窗口尚未 canReceiveKeys",
+        "x": 40,
+        "y": 200,
+        "w": 200,
+        "h": 56
+      },
+      {
+        "id": "arec",
+        "group": "sys",
+        "label": "ActivityRecord",
+        "sub": "配置输入超时 / token",
+        "x": 330,
+        "y": 80,
+        "w": 250,
+        "h": 56
+      },
+      {
+        "id": "imon",
+        "group": "sys",
+        "label": "InputMonitor",
+        "sub": "setFocusedAppLw / requestFocus",
+        "x": 330,
+        "y": 180,
+        "w": 250,
+        "h": 56
+      },
+      {
+        "id": "ims",
+        "group": "sys",
+        "label": "InputManagerService",
+        "sub": "setFocusedApplication / notifyNoFocusedWindowAnr",
+        "x": 330,
+        "y": 280,
+        "w": 250,
+        "h": 56
+      },
+      {
+        "id": "anrc",
+        "group": "sys",
+        "label": "AnrController",
+        "sub": "过滤 + 迟到焦点请求归因",
+        "x": 330,
+        "y": 400,
+        "w": 250,
+        "h": 56
+      },
+      {
+        "id": "ams",
+        "group": "sys",
+        "label": "AMS AnrHelper",
+        "sub": "inputDispatchingTimedOut 之后",
+        "x": 620,
+        "y": 400,
+        "w": 270,
+        "h": 56
+      },
+      {
+        "id": "sf",
+        "group": "sfg",
+        "label": "SurfaceFlinger",
+        "sub": "updateInputFlinger（事务执行）",
+        "x": 970,
+        "y": 100,
+        "w": 230,
+        "h": 56
+      },
+      {
+        "id": "fres",
+        "group": "idisp",
+        "label": "FocusResolver",
+        "sub": "token 是否可聚焦",
+        "x": 970,
+        "y": 320,
+        "w": 230,
+        "h": 56
+      },
+      {
+        "id": "idsp",
+        "group": "idisp",
+        "label": "InputDispatcher",
+        "sub": "mNoFocusedWindowAnrState / mPendingEvent",
+        "x": 970,
+        "y": 420,
+        "w": 230,
+        "h": 56
+      },
+      {
+        "id": "jni",
+        "group": "sys",
+        "label": "NativeInputManager",
+        "sub": "JNI 边界",
+        "x": 620,
+        "y": 280,
+        "w": 270,
+        "h": 56
+      }
+    ],
+    "edges": [
+      {
+        "from": "arec",
+        "to": "imon",
+        "label": "setFocusedApp",
+        "kind": "call"
+      },
+      {
+        "from": "imon",
+        "to": "ims",
+        "label": "InputApplicationHandle",
+        "kind": "call"
+      },
+      {
+        "from": "ims",
+        "to": "jni",
+        "label": "native 调用",
+        "kind": "call"
+      },
+      {
+        "from": "jni",
+        "to": "idsp",
+        "label": "setFocusedApplication",
+        "kind": "call"
+      },
+      {
+        "from": "imon",
+        "to": "sf",
+        "label": "input 事务请求焦点",
+        "kind": "binder"
+      },
+      {
+        "from": "sf",
+        "to": "fres",
+        "label": "window info / focus request",
+        "kind": "callback"
+      },
+      {
+        "from": "idsp",
+        "to": "fres",
+        "label": "setInputWindows 解析",
+        "kind": "call"
+      },
+      {
+        "from": "idsp",
+        "to": "jni",
+        "label": "到期上报 notifyNoFocusedWindowAnr",
+        "kind": "callback"
+      },
+      {
+        "from": "jni",
+        "to": "ims",
+        "label": "CallVoidMethod",
+        "kind": "callback"
+      },
+      {
+        "from": "ims",
+        "to": "anrc",
+        "label": "TimeoutRecord → InputManagerCallback",
+        "kind": "callback"
+      },
+      {
+        "from": "anrc",
+        "to": "ams",
+        "label": "inputDispatchingTimedOut",
+        "kind": "call"
+      }
+    ],
+    "legend": "实线=同步调用 · 虚线=跨进程/回投 · 紫色=SF 路径"
+  },
+  "flow": {
+    "nodes": [
+      {
+        "id": "n0",
+        "kind": "start",
+        "label": "一次输入事件到达",
+        "x": 470,
+        "y": 40
+      },
+      {
+        "id": "n1",
+        "kind": "decision",
+        "label": "需要焦点的非 pointer 事件？",
+        "x": 470,
+        "y": 140
+      },
+      {
+        "id": "n2",
+        "kind": "process",
+        "label": "pointer：按坐标命中可触摸窗口",
+        "x": 820,
+        "y": 140
+      },
+      {
+        "id": "n3",
+        "kind": "process",
+        "label": "取 focusedWindow / focusedApplication",
+        "x": 470,
+        "y": 250
+      },
+      {
+        "id": "n4",
+        "kind": "decision",
+        "label": "两个句柄都为空？",
+        "x": 470,
+        "y": 350
+      },
+      {
+        "id": "n5",
+        "kind": "process",
+        "label": "FAILED：丢弃，不建等待",
+        "x": 120,
+        "y": 350
+      },
+      {
+        "id": "n6",
+        "kind": "decision",
+        "label": "窗口为空 && 应用非空？",
+        "x": 470,
+        "y": 450
+      },
+      {
+        "id": "n7",
+        "kind": "process",
+        "label": "有focus窗口：reset 后正常投递",
+        "x": 820,
+        "y": 450
+      },
+      {
+        "id": "n8",
+        "kind": "decision",
+        "label": "已有 mNoFocusedWindowAnrState？",
+        "x": 470,
+        "y": 550
+      },
+      {
+        "id": "n9",
+        "kind": "process",
+        "label": "deadline = now()+timeout；PENDING",
+        "x": 120,
+        "y": 550
+      },
+      {
+        "id": "n10",
+        "kind": "decision",
+        "label": "currentTime 超过 deadline？",
+        "x": 470,
+        "y": 660
+      },
+      {
+        "id": "n11",
+        "kind": "process",
+        "label": "丢弃事件（记日志）",
+        "x": 820,
+        "y": 660
+      },
+      {
+        "id": "n12",
+        "kind": "process",
+        "label": "到期：token 仍同 && 窗口仍空？",
+        "x": 470,
+        "y": 770
+      },
+      {
+        "id": "n13",
+        "kind": "process",
+        "label": "onAnrLocked → JNI → WMS AnrController",
+        "x": 470,
+        "y": 880
+      },
+      {
+        "id": "n14",
+        "kind": "end",
+        "label": "WMS 归因 → AMS / 窗口转责",
+        "x": 470,
+        "y": 980
+      }
+    ],
+    "edges": [
+      {
+        "from": "n0",
+        "to": "n1"
+      },
+      {
+        "from": "n1",
+        "to": "n2",
+        "label": "pointer"
+      },
+      {
+        "from": "n1",
+        "to": "n3",
+        "label": "按键"
+      },
+      {
+        "from": "n3",
+        "to": "n4"
+      },
+      {
+        "from": "n4",
+        "to": "n5",
+        "label": "是"
+      },
+      {
+        "from": "n4",
+        "to": "n6",
+        "label": "否"
+      },
+      {
+        "from": "n6",
+        "to": "n7",
+        "label": "否"
+      },
+      {
+        "from": "n6",
+        "to": "n8",
+        "label": "是"
+      },
+      {
+        "from": "n8",
+        "to": "n9",
+        "label": "否：建立等待"
+      },
+      {
+        "from": "n8",
+        "to": "n10",
+        "label": "是：继续等"
+      },
+      {
+        "from": "n10",
+        "to": "n11",
+        "label": "是"
+      },
+      {
+        "from": "n10",
+        "to": "n12",
+        "label": "到时复查"
+      },
+      {
+        "from": "n12",
+        "to": "n13",
+        "label": "是"
+      },
+      {
+        "from": "n13",
+        "to": "n14"
+      }
+    ]
+  },
+  "relations": [
+    {
+      "from": "InputMonitor",
+      "to": "InputManagerService",
+      "label": "setFocusedApplication",
+      "kind": "uses"
+    },
+    {
+      "from": "InputManagerService",
+      "to": "InputDispatcher",
+      "label": "JNI setFocusedApplication / notifyNoFocusedWindowAnr",
+      "kind": "uses"
+    },
+    {
+      "from": "FocusResolver",
+      "to": "InputDispatcher",
+      "label": "解析结果决定 focusedWindow 是否为空",
+      "kind": "uses"
+    },
+    {
+      "from": "InputDispatcher",
+      "to": "AnrController",
+      "label": "onAnrLocked 快照成 command",
+      "kind": "owns"
+    },
+    {
+      "from": "AnrController",
+      "to": "ActivityRecord",
+      "label": "forTokenLocked / inputDispatchingTimedOut",
+      "kind": "uses"
+    },
+    {
+      "from": "ActivityRecord",
+      "to": "InputDispatcher",
+      "label": "getInputApplicationHandle 提供 token 与超时",
+      "kind": "uses"
+    }
+  ],
+  "branchTables": [
+    {
+      "step": "s06",
+      "fn": "InputDispatcher::findFocusedWindowTargetLocked",
+      "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2451",
+      "rows": [
+        {
+          "cond": "focusedWindowHandle==null && focusedApplicationHandle==null",
+          "then": "injectionError(FAILED)",
+          "effect": "事件丢弃，不创建等待状态"
+        },
+        {
+          "cond": "focusedWindowHandle!=null",
+          "then": "reset → 注入校验/暂停/前序事件检查",
+          "effect": "正常投递，顺带清掉旧等待"
+        },
+        {
+          "cond": "窗口为空 && 应用非空 && !state",
+          "then": "建 state，返回 PENDING",
+          "effect": "事件留在 mPendingEvent，从 currentTime 起算"
+        },
+        {
+          "cond": "state 存在 && currentTime > timeoutEndTime",
+          "then": "返回 FAILED",
+          "effect": "丢弃事件并记日志（ANR 已上报）"
+        },
+        {
+          "cond": "state 存在 && 未超时",
+          "then": "返回 PENDING",
+          "effect": "继续等待，不续期"
+        }
+      ]
+    },
+    {
+      "step": "s12",
+      "fn": "InputDispatcher::processNoFocusedWindowAnrLocked",
+      "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1034",
+      "rows": [
+        {
+          "cond": "焦点应用为 null 或 token 不同",
+          "then": "记日志后 return",
+          "effect": "不上报（理论上已被 reset 拦截）"
+        },
+        {
+          "cond": "focusedWindowHandle != null",
+          "then": "return",
+          "effect": "窗口回来了，不需要 ANR"
+        },
+        {
+          "cond": "两个条件都不成立",
+          "then": "onAnrLocked",
+          "effect": "快照成回调命令，随后上报 policy"
+        }
+      ]
+    },
+    {
+      "step": "s15",
+      "fn": "AnrController.notifyAppUnresponsive",
+      "ref": "base/services/core/java/com/android/server/wm/AnrController.java:74",
+      "rows": [
+        {
+          "cond": "forTokenLocked == null",
+          "then": "Slog.e + return",
+          "effect": "未知应用，丢弃请求"
+        },
+        {
+          "cond": "activity.mAppStopped",
+          "then": "Slog.d + return",
+          "effect": "已停止应用，丢弃请求"
+        },
+        {
+          "cond": "迟到焦点请求时长 >= 目标 Activity dispatchingTimeout",
+          "then": "notifyWindowUnresponsive",
+          "effect": "责任转给目标窗口（可能不属于该应用）"
+        },
+        {
+          "cond": "否则",
+          "then": "inputDispatchingTimedOut(record, INVALID_PID)",
+          "effect": "归到该 ActivityRecord 的进程，进入 AMS"
+        }
+      ]
+    }
+  ],
+  "verify": {
+    "minSteps": 20,
+    "minMethods": 60,
+    "minCards": 4,
+    "minPitfalls": 10
+  },
+  "scope": [
+    "native/services/inputflinger/dispatcher/InputDispatcher.cpp",
+    "native/services/inputflinger/dispatcher/FocusResolver.cpp",
+    "native/services/surfaceflinger/SurfaceFlinger.cpp",
+    "base/services/core/jni/com_android_server_input_InputManagerService.cpp",
+    "base/services/core/java/com/android/server/input/InputManagerService.java",
+    "base/services/core/java/com/android/server/wm/InputMonitor.java",
+    "base/services/core/java/com/android/server/wm/InputManagerCallback.java",
+    "base/services/core/java/com/android/server/wm/AnrController.java",
+    "base/services/core/java/com/android/server/wm/ActivityRecord.java",
+    "base/services/core/java/com/android/server/wm/DisplayContent.java"
+  ]
+}

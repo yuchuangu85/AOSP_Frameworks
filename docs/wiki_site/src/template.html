@@ -23,11 +23,17 @@
 
 <header class="hdr">
   <div class="hdr-main">
-    <div class="kicker">{{KICKER}}</div>
     <h1>{{TITLE}}</h1>
-    <p class="sub">{{SUBTITLE}}</p>
+    <div class="hdr-meta">
+      <div class="kicker">{{KICKER}}</div>
+      <p class="sub">{{SUBTITLE}}</p>
+    </div>
   </div>
   <div class="hdr-right">
+    <button class="theme-toggle rail-toggle" id="rail-toggle" type="button" aria-pressed="true" aria-controls="rail" title="显示 / 隐藏左侧目录（快捷键 b）">
+      <svg class="ico-panel" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></svg>
+      <span class="tt-label">目录</span>
+    </button>
     <button class="theme-toggle" id="theme-toggle" type="button" aria-pressed="false" title="切换亮/暗色（快捷键 t）">
       <svg class="ico-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
       <svg class="ico-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg>
@@ -41,28 +47,35 @@
   <aside class="rail" id="rail" aria-label="转场步骤"></aside>
 
   <section class="stage">
-    <nav class="tabs" id="tabs">
-      <button class="tab is-on" data-tab="overview">全景 · 架构</button>
-      <button class="tab" data-tab="seq">时序</button>
-      <button class="tab" data-tab="cls">类图</button>
-      <button class="tab" data-tab="flow">流程</button>
-      <button class="tab" data-tab="files">文件结构</button>
-      <button class="tab" data-tab="methods">方法清单</button>
-      <button class="tab" data-tab="deep">精读</button>
-      <button class="tab" data-tab="code">代码逐行</button>
-      <button class="tab" data-tab="risk">降级与坑</button>
-    </nav>
+    <div class="stage-top">
+      <button class="rail-toggle rail-toggle-inline" id="rail-toggle-inline" type="button" aria-pressed="true" aria-controls="rail" title="显示 / 隐藏左侧目录（快捷键 b）">
+        <svg class="ico-panel" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M9.5 4.5v15"/></svg>
+        <span>目录</span>
+      </button>
+      <nav class="tabs" id="tabs">
+        <button class="tab is-on" data-tab="overview">全景 · 架构</button>
+        <button class="tab" data-tab="seq">时序</button>
+        <button class="tab" data-tab="cls">类图</button>
+        <button class="tab" data-tab="flow">流程</button>
+        <button class="tab" data-tab="files">文件结构</button>
+        <button class="tab" data-tab="methods">方法清单</button>
+        <button class="tab" data-tab="deep">精读</button>
+        <button class="tab" data-tab="code">代码逐行</button>
+        <button class="tab" data-tab="risk">降级与坑</button>
+      </nav>
+    </div>
 
     <div class="view is-on" id="view-overview">
-      <div class="step-card" id="step-card"></div>
       <div class="panel">
         <div class="panel-hd">
           <h2>进程与模块边界</h2>
           <span class="hint" id="hint-arch">实线=同步调用 · 虚线=oneway / Binder 单程</span>
+          <div class="panel-tools"></div>
         </div>
         <div class="diagram-wrap" id="diagram-arch" tabindex="0" aria-label="架构图（可缩放拖拽）"></div>
       </div>
       <div class="grid-2">
+        <div class="step-card" id="step-card"></div>
         <div class="panel">
           <div class="panel-hd"><h2>本次解剖的 P0 函数</h2><span class="hint">逐行注释 · 带源码 quote 校验</span></div>
           <div id="p0-list" class="p0-list"></div>
@@ -82,21 +95,21 @@
     
     <div class="view" id="view-seq">
       <div class="panel">
-        <div class="panel-hd"><h2>跨进程时序</h2><span class="hint" id="hint-seq">点击任意消息 → 跳到对应步骤</span></div>
+        <div class="panel-hd"><h2>跨进程时序</h2><span class="hint" id="hint-seq">点击任意消息 → 跳到对应步骤</span><div class="panel-tools"></div></div>
         <div class="diagram-wrap" id="diagram-seq" tabindex="0" aria-label="时序图（可缩放拖拽）"></div>
       </div>
     </div>
 
     <div class="view" id="view-cls">
       <div class="panel">
-        <div class="panel-hd"><h2>类图</h2><span class="hint">实线=创建/持有 · 虚线=使用</span></div>
+        <div class="panel-hd"><h2>类图</h2><span class="hint">实线=创建/持有 · 虚线=使用</span><div class="panel-tools"></div></div>
         <div class="diagram-wrap" id="diagram-cls" tabindex="0" aria-label="类图（可缩放拖拽）"></div>
       </div>
     </div>
 
     <div class="view" id="view-flow">
       <div class="panel">
-        <div class="panel-hd"><h2>判定流程</h2><span class="hint" id="hint-flow">含无 player / 异常两条降级路径</span></div>
+        <div class="panel-hd"><h2>判定流程</h2><span class="hint" id="hint-flow">含无 player / 异常两条降级路径</span><div class="panel-tools"></div></div>
         <div class="diagram-wrap" id="diagram-flow" tabindex="0" aria-label="流程图（可缩放拖拽）"></div>
       </div>
     </div>

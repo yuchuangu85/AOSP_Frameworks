@@ -1,0 +1,51 @@
+{
+ "title": "FocusResolver 判定：token 只是请求，窗口要「合格」",
+ "tldr": "token 对应的一批 native 窗口里至少一个可见、且匹配的窗口都可聚焦，才授予焦点；否则请求挂起。",
+ "why": "「可见」「可触摸」「可聚焦」是三件事。这解释了为什么屏幕上有画面、甚至能点，却没有焦点窗口——NOT_FOCUSABLE 或尚未可见都会让请求悬着。",
+ "concepts": [
+  {
+   "term": "NOT_FOCUSABLE",
+   "text": "窗口输入配置：可见可触摸，但不接受焦点。"
+  },
+  {
+   "term": "pending focus request",
+   "text": "请求已到达，但窗口尚不满足条件时保留的状态。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "void InputDispatcher::setFocusedWindow(...)",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:7247",
+   "what": "把请求交给 FocusResolver。"
+  },
+  {
+   "call": "void InputDispatcher::onWindowInfosChanged(...)",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:7373",
+   "what": "window info 更新也会驱动重新解析。"
+  },
+  {
+   "call": "bool FocusResolver::isTokenFocusable(...)",
+   "ref": "native/services/inputflinger/dispatcher/FocusResolver.cpp:170",
+   "what": "多窗口时：至少一个可见、所有匹配窗口都可聚焦。"
+  }
+ ],
+ "state": [
+  {
+   "field": "focusedWindowHandle",
+   "before": "旧窗口或 null",
+   "after": "满足条件才变成新窗口",
+   "note": "不满足时仍为空，本页等待就继续。"
+  }
+ ],
+ "threads": "输入派发线程。",
+ "pitfalls": [
+  "用「应用已绘制/已显示」推断输入焦点已就绪。",
+  "把 NOT_FOCUSABLE 当成「不可见」。"
+ ],
+ "debug": [
+  "查窗口的 inputConfig 是否带 NOT_FOCUSABLE。",
+  "确认 window info 是否已包含该 token 的窗口。"
+ ],
+ "next": "此时如果来了一个按键会怎样？见第 5 步。",
+ "step": "s04"
+}

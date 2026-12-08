@@ -1,0 +1,412 @@
+{
+ "notes": [
+  {
+   "at": 1,
+   "kind": "note",
+   "text": "目标选择入口：只处理需要焦点的事件；pointer 在这里分叉走命中测试。",
+   "quote": "InputDispatcher::findFocusedWindowTargetLocked(nsecs_t currentTime"
+  },
+  {
+   "at": 3,
+   "kind": "data",
+   "text": "**按事件所属 display 取状态**：不同 display 各有焦点应用/窗口与等待状态。",
+   "quote": "ui::LogicalDisplayId displayId = getTargetDisplayId(entry);"
+  },
+  {
+   "at": 4,
+   "kind": "data",
+   "text": "焦点窗口句柄：由 FocusResolver 解析后才有值，WMS 发过请求不代表这里有值。",
+   "quote": "sp<WindowInfoHandle> focusedWindowHandle = getFocusedWindowHandleLocked(displayId);"
+  },
+  {
+   "at": 5,
+   "kind": "data",
+   "text": "焦点应用句柄：走另一条路径单独维护，**可能先于窗口就绪**。",
+   "quote": "std::shared_ptr<InputApplicationHandle> focusedApplicationHandle ="
+  },
+  {
+   "at": 8,
+   "kind": "note",
+   "text": "前置说明：两个句柄都空时直接丢弃事件。",
+   "quote": "// If there is no currently focused window and no focused application"
+  },
+  {
+   "at": 9,
+   "kind": "note",
+   "text": "续行同上。",
+   "quote": "// then drop the event."
+  },
+  {
+   "at": 10,
+   "kind": "branch",
+   "text": "**两个都空 → FAILED 丢弃**：没有可等待对象，不创建 ANR 等待状态。",
+   "quote": "if (focusedWindowHandle == nullptr && focusedApplicationHandle == nullptr) {"
+  },
+  {
+   "at": 11,
+   "kind": "note",
+   "text": "日志与丢弃：这类事件根本不会进入计时。",
+   "quote": "ALOGI(\"Dropping %s event because there is no focused window or focused application in \""
+  },
+  {
+   "at": 13,
+   "kind": "note",
+   "text": "日志带上事件类型与 display，便于对照现场。",
+   "quote": "ftl::enum_string(entry.type).c_str(), displayId.toString().c_str());"
+  },
+  {
+   "at": 14,
+   "kind": "note",
+   "text": "不满足前置条件统一返回 FAILED：事件被丢弃，dispatchKeyLocked 得到「已完成（失败）」。",
+   "quote": "return injectionError(InputEventInjectionResult::FAILED);"
+  },
+  {
+   "at": 15,
+   "kind": "note",
+   "text": "两个都空的分支结束。",
+   "quote": "}"
+  },
+  {
+   "at": 17,
+   "kind": "note",
+   "text": "按键丢弃 feature 开关命中时直接失败，**不会**走到下面的焦点等待。",
+   "quote": "// Drop key events if requested by input feature"
+  },
+  {
+   "at": 18,
+   "kind": "branch",
+   "text": "feature 开关按配置丢弃特定按键，发生在焦点等待判断之前。",
+   "quote": "if (focusedWindowHandle != nullptr &&"
+  },
+  {
+   "at": 20,
+   "kind": "note",
+   "text": "命中开关 → 直接失败，不会进入计时。",
+   "quote": "return injectionError(InputEventInjectionResult::FAILED);"
+  },
+  {
+   "at": 21,
+   "kind": "note",
+   "text": "按键丢弃开关分支结束。",
+   "quote": "}"
+  },
+  {
+   "at": 23,
+   "kind": "note",
+   "text": "上游注释交代由来：兼容行为、**只在有事件要派发时才开始计数**、触摸切走应用会取消；也承认 input 判断不了「应该有」焦点窗口，归因交给 policy。",
+   "quote": "// Compatibility behavior: raise ANR if there is a focused application, but no focused window."
+  },
+  {
+   "at": 25,
+   "kind": "note",
+   "text": "触摸切走应用会取消等待；注释也说明 input 判断不了「应该有」焦点窗口。",
+   "quote": "// start interacting with another application via touch (app switch). This code"
+  },
+  {
+   "at": 26,
+   "kind": "note",
+   "text": "注释后半：说明该逻辑为什么还留在 input 侧。",
+   "quote": "// if the \"no focused window ANR\" is moved to the policy. Input doesn"
+  },
+  {
+   "at": 27,
+   "kind": "note",
+   "text": "续行：input 无法判断应用「应该有」焦点窗口。",
+   "quote": "// an app is expected to have a focused window."
+  },
+  {
+   "at": 28,
+   "kind": "branch",
+   "text": "**进入本页主线的条件**：有焦点应用、没有焦点窗口。",
+   "quote": "if (focusedWindowHandle == nullptr && focusedApplicationHandle != nullptr) {"
+  },
+  {
+   "at": 29,
+   "kind": "branch",
+   "text": "还没有等待状态 → 本次查找即「首次发现」，**起点在这里**（不是应用启动/事件时间戳）。",
+   "quote": "if (!mNoFocusedWindowAnrState.has_value()) {"
+  },
+  {
+   "at": 31,
+   "kind": "call",
+   "text": "超时取自应用配置；DEFAULT_INPUT_DISPATCHING_TIMEOUT 只作兜底。",
+   "quote": "std::chrono::nanoseconds timeout = focusedApplicationHandle->getDispatchingTimeout("
+  },
+  {
+   "at": 33,
+   "kind": "state",
+   "text": "**deadline 算法**：本轮采样的 currentTime + 应用 dispatchingTimeout。",
+   "quote": "const nsecs_t noFocusedWindowEndTime = currentTime + timeout.count();"
+  },
+  {
+   "at": 34,
+   "kind": "state",
+   "text": "把应用句柄、事件 id、原始 eventTime、配置时长快照进状态；之后改配置不会就地延长。",
+   "quote": "mNoFocusedWindowAnrState ="
+  },
+  {
+   "at": 36,
+   "kind": "data",
+   "text": "快照事件 id：上报时用于定位是哪条输入触发的。",
+   "quote": "focusedApplicationHandle, entry.id,"
+  },
+  {
+   "at": 37,
+   "kind": "data",
+   "text": "时长按毫秒保存，供 pre-ANR 与上报使用。",
+   "quote": "std::chrono::duration_cast<std::chrono::milliseconds>("
+  },
+  {
+   "at": 38,
+   "kind": "state",
+   "text": "构造参数收尾：duration 以毫秒记录，供 pre-ANR 与上报使用。",
+   "quote": "timeout));"
+  },
+  {
+   "at": 39,
+   "kind": "state",
+   "text": "记录 display，到期复查要用它重新取应用与窗口。",
+   "quote": "mAwaitedApplicationDisplayId = displayId;"
+  },
+  {
+   "at": 41,
+   "kind": "note",
+   "text": "日志续行。",
+   "quote": "\"window when it finishes starting up. Will wait for %\" PRId64 \"ms\","
+  },
+  {
+   "at": 42,
+   "kind": "note",
+   "text": "应用可能还在启动，日志说明「先等它把窗口加进来」。",
+   "quote": "focusedApplicationHandle->getName().c_str(), millis(timeout));"
+  },
+  {
+   "at": 43,
+   "kind": "note",
+   "text": "把 deadline 合并进下一次唤醒，Looper 到点醒来做检查。",
+   "quote": "nextWakeupTime = std::min(nextWakeupTime, mNoFocusedWindowAnrState->timeoutEndTime);"
+  },
+  {
+   "at": 44,
+   "kind": "note",
+   "text": "**PENDING = 事件没派发出去**：mPendingEvent 保留，这不是「应用没 ACK」。",
+   "quote": "return injectionError(InputEventInjectionResult::PENDING);"
+  },
+  {
+   "at": 45,
+   "kind": "branch",
+   "text": "已过 deadline 又进来查找 → 丢弃事件。这里用 `>`，processAnrsLocked 判定用 `>=`。",
+   "quote": "} else if (currentTime > mNoFocusedWindowAnrState->timeoutEndTime) {"
+  },
+  {
+   "at": 46,
+   "kind": "note",
+   "text": "注释写明「ANR 已上报」：到这一步事件只是被清掉。",
+   "quote": "// Already raised ANR. Drop the event"
+  },
+  {
+   "at": 48,
+   "kind": "note",
+   "text": "丢弃日志带上事件类型，便于对照现场。",
+   "quote": "ftl::enum_string(entry.type).c_str());"
+  },
+  {
+   "at": 49,
+   "kind": "note",
+   "text": "已过 deadline → 丢弃事件（注释写明 ANR 已上报）。",
+   "quote": "return injectionError(InputEventInjectionResult::FAILED);"
+  },
+  {
+   "at": 50,
+   "kind": "note",
+   "text": "既没超时也不是首次：落到继续等待。",
+   "quote": "} else {"
+  },
+  {
+   "at": 51,
+   "kind": "note",
+   "text": "仍在 deadline 内继续等，**不刷新 deadline**。",
+   "quote": "// Still waiting for the focused window"
+  },
+  {
+   "at": 53,
+   "kind": "note",
+   "text": "超时/等待分支结束。",
+   "quote": "}"
+  },
+  {
+   "at": 54,
+   "kind": "note",
+   "text": "「窗口空 + 应用非空」分支结束。",
+   "quote": "}"
+  },
+  {
+   "at": 56,
+   "kind": "note",
+   "text": "走到这里说明焦点窗口非空，**先清掉可能残留的等待**再继续。",
+   "quote": "// we have a valid, non-null focused window"
+  },
+  {
+   "at": 57,
+   "kind": "note",
+   "text": "**复位点 1**：拿到非空焦点窗口就清等待，位置在注入校验/暂停检查/前序事件检查之前。",
+   "quote": "resetNoFocusedWindowTimeoutLocked();"
+  },
+  {
+   "at": 59,
+   "kind": "note",
+   "text": "注入类事件的校验，与本次 ANR 无关。",
+   "quote": "// Verify targeted injection."
+  },
+  {
+   "at": 61,
+   "kind": "note",
+   "text": "注入事件目标不匹配 → 丢弃（TARGET_MISMATCH）。",
+   "quote": "ALOGW(\"Dropping injected event: %s\", (*err).c_str());"
+  },
+  {
+   "at": 62,
+   "kind": "note",
+   "text": "目标不匹配 → 丢弃。",
+   "quote": "return injectionError(InputEventInjectionResult::TARGET_MISMATCH);"
+  },
+  {
+   "at": 63,
+   "kind": "note",
+   "text": "注入校验分支结束。",
+   "quote": "}"
+  },
+  {
+   "at": 65,
+   "kind": "branch",
+   "text": "窗口存在但被暂停派发 → PENDING，但这是「暂停」的另一路等待。",
+   "quote": "if (focusedWindowHandle->getInfo()->inputConfig.test("
+  },
+  {
+   "at": 67,
+   "kind": "note",
+   "text": "窗口暂停派发：返回 PENDING，但属于「暂停」等待，不是焦点缺失。",
+   "quote": "ALOGI(\"Waiting because %s is paused\", focusedWindowHandle->getName().c_str());"
+  },
+  {
+   "at": 68,
+   "kind": "note",
+   "text": "暂停派发：事件再等，和焦点缺失是两回事。",
+   "quote": "return injectionError(InputEventInjectionResult::PENDING);"
+  },
+  {
+   "at": 69,
+   "kind": "note",
+   "text": "暂停派发分支结束。",
+   "quote": "}"
+  },
+  {
+   "at": 71,
+   "kind": "note",
+   "text": "键事件与前序事件串行化：前序事件可能搬走焦点。",
+   "quote": "// If the event is a key event, then we must wait for all previous events to"
+  },
+  {
+   "at": 73,
+   "kind": "note",
+   "text": "说明性注释：side-effect of transferring focus to a d",
+   "quote": "// side-effect of transferring focus to a different window and we want to"
+  },
+  {
+   "at": 74,
+   "kind": "note",
+   "text": "空注释行。",
+   "quote": "//"
+  },
+  {
+   "at": 75,
+   "kind": "note",
+   "text": "注释续行。",
+   "quote": "//"
+  },
+  {
+   "at": 76,
+   "kind": "note",
+   "text": "举例：点按钮弹出新窗口后紧接着按 A，用户期待 A 送到新窗口。",
+   "quote": "// Suppose the user touches a button in a window then immediately presses \"A\"."
+  },
+  {
+   "at": 77,
+   "kind": "note",
+   "text": "续行：按钮导致弹窗时，A 键也要进弹窗。",
+   "quote": "// If the button causes a pop-up window to appear then we want to ensure that"
+  },
+  {
+   "at": 78,
+   "kind": "note",
+   "text": "续行。",
+   "quote": "// the \"A\" key is delivered to the new pop-up window.  This is because users"
+  },
+  {
+   "at": 79,
+   "kind": "note",
+   "text": "续行：用户打字时会预期 UI 已变。",
+   "quote": "// often anticipate pending UI changes when typing on a keyboard."
+  },
+  {
+   "at": 80,
+   "kind": "note",
+   "text": "续行：因此要让按键与所有前序事件串行化。",
+   "quote": "// To obtain this behavior, we must serialize key events with respect to all"
+  },
+  {
+   "at": 81,
+   "kind": "note",
+   "text": "续行结束。",
+   "quote": "// prior input events."
+  },
+  {
+   "at": 82,
+   "kind": "branch",
+   "text": "只有键事件做前序串行化，motion 不走这里。",
+   "quote": "if (entry.type == EventEntry::Type::KEY) {"
+  },
+  {
+   "at": 83,
+   "kind": "branch",
+   "text": "前序事件尚未完成 → 按键再等（超时来自 mKeyIsWaitingForEventsTimeout）。",
+   "quote": "if (shouldWaitToSendKeyLocked(currentTime, focusedWindowHandle->getName().c_str())) {"
+  },
+  {
+   "at": 84,
+   "kind": "note",
+   "text": "把按键等待的超时也合并进唤醒时间。",
+   "quote": "nextWakeupTime = std::min(nextWakeupTime, *mKeyIsWaitingForEventsTimeout);"
+  },
+  {
+   "at": 85,
+   "kind": "note",
+   "text": "前序未完成 → 按键再等。",
+   "quote": "return injectionError(InputEventInjectionResult::PENDING);"
+  },
+  {
+   "at": 86,
+   "kind": "note",
+   "text": "按键串行化分支结束。",
+   "quote": "}"
+  },
+  {
+   "at": 87,
+   "kind": "note",
+   "text": "结构行：分支/作用域收尾（与相邻逻辑一致）。",
+   "quote": "}"
+  },
+  {
+   "at": 88,
+   "kind": "note",
+   "text": "成功：返回焦点窗口句柄，后续直接投递。",
+   "quote": "// Success!"
+  },
+  {
+   "at": 90,
+   "kind": "note",
+   "text": "结构行：分支/作用域收尾（与相邻逻辑一致）。",
+   "quote": "}"
+  }
+ ]
+}

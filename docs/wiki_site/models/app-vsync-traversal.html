@@ -1,0 +1,983 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>App VSYNC 后，TRAVERSAL 到底做了什么？ · 模型</title>
+<script>
+(function(){try{
+  var s=localStorage.getItem('st-theme');
+  var sys=window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';
+  var f=null;try{f=new URLSearchParams(location.search).get('theme');}catch(e){}
+  document.documentElement.dataset.theme=(f==='light'||f==='dark')?f:(s||sys);
+}catch(e){document.documentElement.dataset.theme='dark';}})();
+</script>
+<style>:root {
+  --bg: #23262b;
+  --bg-2: #2a2e34;
+  --panel: #2d3138;
+  --panel-2: #363b43;
+  --line: rgba(255, 255, 255, 0.16);
+  --line-2: rgba(255, 255, 255, 0.30);
+  --tx: #f5f8fc;
+  --tx-2: #c8d1dd;
+  --tx-3: #98a5b5;
+  --wms: #ffb454;
+  --shell: #33d6c0;
+  --app: #4c8dff;
+  --sf: #c792ea;
+  --code: #dbe4ee;
+  --mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --panel-solid: #2d3138;
+  --accent: #4c8dff;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg);
+  color: var(--tx);
+  font: 14px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+.bg-grid {
+  position: fixed; inset: 0; pointer-events: none; z-index: 0;
+  background-image: linear-gradient(rgba(255,255,255,0.022) 1px, transparent 1px),
+                    linear-gradient(90deg, rgba(255,255,255,0.022) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: radial-gradient(ellipse at 50% 0%, #000 20%, transparent 78%);
+}
+
+/* ---------------- header ----------------
+   压缩版，左侧文字固定两行：第一行标题，第二行 kicker（AOSP · 版本）+ 副标题；
+   右侧按钮与统计胶囊同在一行。两行都用「省略号」截断，绝不与右侧重叠、也不多占高度。
+   整页固定视口高度，所以 header 越矮，给图表/代码的区域越高。 */
+.hdr {
+  position: relative; z-index: 2;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 5px 20px 6px; min-height: 40px;
+  border-bottom: 1px solid var(--line);
+  backdrop-filter: blur(6px);
+}
+/* 左块：两行、每行都单行省略 —— 换行只由外层 flex 决定，内部不会把标题/说明挤到同一行 */
+.hdr-main { display: flex; flex-direction: column; justify-content: center; gap: 1px;
+  min-width: 0; flex: 1 1 auto; }
+.hdr-main > * { min-width: 0; }
+/* 第二行：kicker 定宽 + 副标题吃剩余 */
+.hdr-meta { display: flex; flex-wrap: nowrap; align-items: baseline; gap: 8px; min-width: 0; }
+/* kicker 先取自身内容宽度，放不下才截断到 40%；副标题用剩下的空间 */
+.hdr-meta .kicker { flex: 0 1 auto; min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; }
+/* 副标题在 flex 分配里有优先 shrink（9999），空间紧张时先省略副标题、保住 kicker */
+.hdr .sub { flex-shrink: 9999; }
+.hdr .sub { flex: 0 1 auto; min-width: 0; }
+.kicker { font: 10px/1.2 var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--wms); white-space: nowrap; }
+.hdr h1 { margin: 0; font-size: 16px; line-height: 1.25; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sub { margin: 0; color: var(--tx-3); font-size: 11px; line-height: 1.25;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hdr-stats { display: flex; gap: 6px; flex-wrap: nowrap; justify-content: flex-end; }
+.stat {
+  min-width: 0; display: flex; align-items: baseline; gap: 5px;
+  padding: 2px 8px; border: 1px solid var(--line); border-radius: 7px;
+  background: linear-gradient(180deg, rgba(255,255,255,0.05), rgba(255,255,255,0.015));
+  white-space: nowrap;
+}
+.stat b { font: 600 12.5px/1.25 var(--mono); color: var(--tx); }
+.stat span { font-size: 10px; color: var(--tx-3); }
+
+/* ---------------- layout ----------------
+   整页固定为视口高度：header / footer 各占自身高度，中间 .app 吃掉剩余；
+   .rail 与 .stage 各自内部滚动，页面本身不滚。
+   各视图（.view）用纵向 flex 撑满 .stage 剩余高度，内部滚动区用 flex:1 + min-height:0。
+   下方遗留的 `calc(100vh - Npx)` 高度已被这些 flex 规则覆盖，只作旧浏览器的兜底。 */
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden; }
+.app { position: relative; z-index: 1; display: grid; grid-template-columns: minmax(0, 296px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr); flex: 1 1 auto; min-height: 0; min-width: 0; }
+/* 显式放列：rail 用 display:none 收起后不占格，stage 若靠自动放置会落到第 1 列（宽 0） */
+.rail { grid-column: 1; grid-row: 1; }
+.stage { grid-column: 2; grid-row: 1; }
+/* 收起目录：列宽归零（列用 minmax 定义，0 才真的为 0），按钮留在顶部 */
+.app.rail-off { grid-template-columns: 0 minmax(0, 1fr); }
+.app.rail-off .rail { display: none; }
+.rail {
+  border-right: 1px solid var(--line);
+  padding: 18px 10px 40px 14px;
+  overflow-y: auto; overscroll-behavior: contain;
+  min-height: 0; min-width: 0;
+}
+.rail::-webkit-scrollbar, .code-wrap::-webkit-scrollbar { width: 8px; height: 8px; }
+.rail::-webkit-scrollbar-thumb, .code-wrap::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 8px; }
+.phase { margin: 16px 0 6px; font: 10.5px/1.5 var(--mono); letter-spacing: 0.04em; color: var(--tx-3); }
+.phase span { letter-spacing: 0; opacity: .7; }
+.phase:first-child { margin-top: 2px; }
+.step {
+  position: relative; display: grid; grid-template-columns: 26px 1fr; gap: 9px;
+  padding: 8px 10px 8px 8px; margin: 2px 0; border-radius: 8px; cursor: pointer;
+  border: 1px solid transparent; transition: background 0.15s, border-color 0.15s;
+}
+.step:hover { background: rgba(255,255,255,0.035); }
+.step.is-on { background: rgba(255,255,255,0.055); border-color: var(--line-2); }
+.step .n { font: 600 11px/1.5 var(--mono); color: var(--tx-3); text-align: right; padding-top: 2px; }
+.step .t { font-size: 12.5px; line-height: 1.45; color: var(--tx-2); }
+.step.is-on .t { color: var(--tx); }
+.step .lane-dot { position: absolute; left: 0; top: 12px; width: 3px; height: 16px; border-radius: 2px; opacity: 0.85; }
+.step .p0tag { display: inline-block; margin-left: 6px; padding: 0 5px; font: 10px/16px var(--mono); border-radius: 4px;
+  color: var(--wms); border: 1px solid rgba(255,180,84,0.35); background: rgba(255,180,84,0.08); }
+
+/* ---------------- stage ---------------- */
+.stage { padding: 14px 34px 6px 26px; min-width: 0; min-height: 0;
+  display: flex; flex-direction: column; overflow: hidden; }
+.stage-top { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.tabs { flex: 1 1 auto; min-width: 0; display: flex; gap: 4px; border-bottom: 1px solid var(--line);
+  flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
+.tab { flex: none; white-space: nowrap; }
+.tab {
+  appearance: none; border: 0; background: transparent; color: var(--tx-3);
+  font: 500 13px/1 inherit; padding: 12px 14px; cursor: pointer; position: relative;
+}
+.tab:hover { color: var(--tx-2); }
+.tab.is-on { color: var(--tx); }
+.tab.is-on::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; background: var(--wms); border-radius: 2px; }
+/* 视图撑满 stage 剩余高度：内部滚动区靠 flex:1 + min-height:0 吃掉剩余空间 */
+.view { display: none; }
+/* 子项按 flex-basis 0 分配，避免内容固有高度把剩余高度挤成 0（窄屏时尤其明显） */
+.view.is-on { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
+.view.is-on > * { flex-shrink: 0; }
+.view > .panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; margin-bottom: 0; }
+.view > .panel > .panel-hd { flex: 0 0 auto; }
+.view > .panel > .diagram-wrap, .view > .panel > .zoom-wrap { flex: 1 0 0; min-height: 0; }
+/* 图容器接管「块」「面板」原有的外边距/内边距/圆角，让画布铺满面板剩余区域 */
+.view > .panel > .zoom-wrap { margin: 0 -16px; border-radius: 0 0 13px 13px; }
+/* 全景视图：阶段卡片固定在顶部，架构图占固定高度，下面的「P0 函数 / 一句话 / 学习路径」整体滚动 */
+#view-overview { overflow-y: auto; overscroll-behavior: contain; }
+#view-overview > .step-card { flex: none; }
+/* 架构图面板给固定高度（标题栏 + 画布），画布吃满面板剩余高度 */
+/* 架构图要「高度方向显示整体」：面板高度按窗口高度尽量给足（最高 88vh），
+   保证常见的 1320×560 / 1240×560 图在 100% 下能整幅看到高度方向；放不下时可滚动/拖拽 */
+#view-overview > .panel { flex: 0 0 auto; height: clamp(420px, 84vh, 900px); }
+#view-overview > .panel > #diagram-arch { flex: 1 1 auto; min-height: 0; }
+#view-overview > .grid-2 { flex: 0 0 auto; padding-bottom: 4px; margin-top: 16px; }
+/* 步骤卡现在是架构图下面的第一块：在网格里占满一整行，其余三块仍按两列排 */
+#view-overview .grid-2 > .step-card { grid-column: 1 / -1; margin-bottom: 0; }
+/* 卡片与下面两块之间再空一些，避免贴在一起（网格行距 16px 之外再加 12px） */
+#view-overview .grid-2 > .step-card + .panel { margin-top: 12px; }
+
+/* 平铺式视图（精读 / 代码逐行）本身滚动，卡片不会被 flex 压扁 */
+.view.is-on.view-scroll { display: block; flex: 1 1 auto; overflow: auto; overscroll-behavior: contain; }
+.view.is-on.view-scroll > .panel { display: block; flex: none; }
+@keyframes fade { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+
+.panel { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); margin-bottom: 16px; overflow: hidden; }
+.panel-hd { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 8px 14px 8px 18px; border-bottom: 1px solid var(--line); }
+/* 图缩放控件放在标题栏右侧，图本身占满整个剩余高度、不被遮挡 */
+.panel-tools { margin-left: auto; display: flex; align-items: center; align-self: center; flex: none; }
+.panel-tools:empty { display: none; }
+.panel-tools .zoom-ui { position: static; backdrop-filter: none; }
+.panel-hd h2 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: 0.01em; }
+.hint { font-size: 11.5px; color: var(--tx-3); }
+.grid-2 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 16px; }
+.diagram-wrap { padding: 12px 16px 18px; overflow: auto; }
+
+/* 图缩放/拖拽容器：盖住原有 padding，控件浮在右上角 */
+.zoom-wrap { position: relative; overflow: hidden; padding: 0; touch-action: none; flex: 1 1 auto; min-height: 260px; height: 62vh; }
+/* 视图内的图容器按剩余高度撑开，不再用 vh 固定 */
+.view .zoom-wrap { height: auto; }
+.view { min-height: 0; }
+.zoom-wrap > svg {
+  display: block; position: absolute; left: 0; top: 0;
+  max-width: none; user-select: none;
+  /* 放大是改布局尺寸，文字与描边会重新栅格化，因此放大后依然锐利 */
+}
+.zoom-wrap.is-dragging { cursor: grabbing; }
+.zoom-wrap.grab { cursor: grab; }
+.zoom-ui {
+  position: absolute; top: 8px; right: 10px; display: flex; align-items: center; gap: 3px;
+  padding: 2px 3px; border-radius: 8px; z-index: 3;
+  border: 1px solid var(--line); background: var(--panel-solid, rgba(12,16,22,0.82));
+  backdrop-filter: blur(6px);
+}
+.zoom-ui button {
+  min-width: 22px; height: 20px; padding: 0 5px; cursor: pointer;
+  font: 11px/1 var(--mono); color: var(--tx-2);
+  background: transparent; border: 1px solid var(--line); border-radius: 5px;
+}
+.zoom-ui button:hover { color: var(--tx); border-color: var(--accent, #4c8dff); }
+.zoom-ui .zoom-val { min-width: 38px; text-align: center; font: 11px/1 var(--mono); color: var(--tx-3); }
+.zoom-hint { position: absolute; left: 12px; bottom: 8px; z-index: 3; font: 10.5px/1.4 var(--mono); color: var(--tx-3); opacity: 0.75; pointer-events: none; }
+.zoom-wrap.is-zoomed .zoom-hint { opacity: 0; }
+
+.diagram { width: 100%; height: auto; display: block; }
+
+/* svg text */
+.grp { fill: rgba(255,255,255,0.012); stroke-dasharray: 4 5; stroke-opacity: 0.45; }
+.grp-label { font: 11px/1 var(--mono); letter-spacing: 0.1em; opacity: 0.85; }
+.box rect { fill: rgba(255,255,255,0.04); stroke: rgba(255,255,255,0.14); }
+.bx { fill: var(--tx); font-size: 12.5px; font-weight: 600; }
+.bs { fill: var(--tx-3); font-size: 10.5px; }
+.edge { fill: none; stroke-width: 1.4; opacity: 0.95; }
+.el { fill: var(--tx-2); font-size: 10px; }
+.halo { paint-order: stroke; stroke: #26292e; stroke-width: 4px; stroke-linejoin: round; }
+.band { fill: rgba(255,255,255,0.014); }
+.lane-hd { fill: rgba(255,255,255,0.035); }
+.lane-t { font: 600 12px/1 -apple-system, sans-serif; }
+.lane-vl { stroke-width: 1.5; stroke-dasharray: 4 5; opacity: 0.9; }
+.msg { cursor: pointer; }
+.msg line, .msg path { stroke-width: 1.4; }
+.msg:hover line, .msg:hover path { stroke-width: 2.2; }
+.ml { fill: var(--tx-2); font-size: 11px; }
+.msg.is-on .ml { fill: var(--tx); font-weight: 600; }
+.mn { fill: var(--tx-3); font: 10px/1 var(--mono); }
+.tier { fill: var(--tx-3); font: 11px/1 var(--mono); letter-spacing: 0.1em; }
+.cls rect { fill: rgba(255,255,255,0.035); }
+.cn { font-size: 13px; font-weight: 600; }
+.cs { fill: var(--tx-3); font-size: 10.5px; }
+.cm { fill: var(--tx-2); font: 11px/1.4 var(--mono); }
+.rel { fill: none; stroke: rgba(255,255,255,0.28); stroke-width: 1.2; }
+.rl { fill: var(--tx-3); font-size: 9.5px; }
+.fproc { fill: rgba(255,255,255,0.045); stroke: rgba(255,255,255,0.14); }
+.fterm { fill: rgba(255,180,84,0.10); stroke: rgba(255,180,84,0.45); }
+.fd { fill: rgba(51,214,192,0.07); stroke: rgba(51,214,192,0.45); }
+.fn { fill: var(--tx); font-size: 12px; }
+.fedge { fill: none; stroke: rgba(255,255,255,0.34); stroke-width: 1.4; }
+.fl { fill: var(--tx-3); font-size: 10.5px; }
+
+/* ---------------- step card ---------------- */
+.step-card { display: none; border: 1px solid var(--line-2); border-left: 3px solid var(--wms); border-radius: 12px; padding: 14px 18px; margin-bottom: 16px; background: linear-gradient(90deg, rgba(255,180,84,0.06), transparent 60%); }
+.step-card.is-on { display: block; }
+.step-card .sc-hd { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.step-card .sc-n { font: 600 11px/1 var(--mono); color: var(--wms); }
+.step-card h3 { margin: 0; font-size: 15px; }
+.step-card p { margin: 6px 0 10px; color: var(--tx-2); font-size: 13px; }
+.refs { display: flex; flex-wrap: wrap; gap: 8px; }
+.ref { font: 11px/1.6 var(--mono); color: var(--tx-2); border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; background: rgba(255,255,255,0.03); }
+.ref b { color: var(--shell); font-weight: 600; }
+
+/* ---------------- p0 list ---------------- */
+.p0-list { padding: 6px 0 10px; }
+.p0-item { display: grid; grid-template-columns: 1fr auto; gap: 10px; padding: 9px 18px; border-bottom: 1px dashed rgba(255,255,255,0.06); cursor: pointer; }
+.p0-item:last-child { border-bottom: 0; }
+.p0-item:hover { background: rgba(255,255,255,0.03); }
+.p0-item .nm { font: 12.5px/1.4 var(--mono); color: var(--tx); }
+.p0-item .wh { font-size: 11.5px; color: var(--tx-3); margin-top: 3px; }
+.cov { font: 11px/1 var(--mono); color: var(--shell); white-space: nowrap; padding-top: 4px; }
+.cov.low { color: #ff9f43; }
+
+/* ---------------- code ---------------- */
+.code-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { font: 11.5px/1 var(--mono); padding: 7px 10px; border-radius: 7px; border: 1px solid var(--line); color: var(--tx-2); background: rgba(255,255,255,0.02); cursor: pointer; }
+.chip:hover { border-color: var(--line-2); color: var(--tx); }
+.chip.is-on { color: #26292e; background: var(--wms); border-color: var(--wms); font-weight: 600; }
+.code-tools { display: flex; align-items: center; gap: 10px; }
+.code-tools input[type="search"] { width: 210px; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--line); background: rgba(0,0,0,0.35); color: var(--tx); font: 12px/1 var(--mono); outline: none; }
+.code-tools input[type="search"]:focus { border-color: var(--shell); }
+.sw { font-size: 11.5px; color: var(--tx-3); display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.step-hint { display: none; margin-bottom: 10px; font-size: 12px; color: var(--tx-2); border-left: 2px solid var(--shell); padding-left: 10px; }
+.step-hint.is-on { display: block; }
+.code-bar, .step-hint { flex: none; }
+.code-wrap { border: 1px solid var(--line); border-radius: 12px; overflow: auto; max-height: calc(100vh - 260px); background: #191c21; }
+.code { min-width: 900px; font: 12px/1.85 var(--mono); }
+.crow { display: grid; grid-template-columns: 58px minmax(0, 1fr) 360px; align-items: start; border-bottom: 1px solid rgba(255,255,255,0.024); }
+.crow:hover { background: rgba(255,255,255,0.035); }
+.crow.has-note { background: rgba(255,255,255,0.017); }
+.crow.is-focus { background: rgba(255,180,84,0.09); }
+.crow .ln { color: #4b5869; text-align: right; padding: 0 10px 0 0; user-select: none; border-right: 1px solid rgba(255,255,255,0.05); }
+.crow .lc { padding: 0 14px; white-space: pre; overflow-x: auto; color: var(--code); }
+.crow .la { padding: 1px 12px 3px 12px; font: 11.5px/1.6 -apple-system, "PingFang SC", sans-serif; color: var(--tx-2); border-left: 1px solid rgba(255,255,255,0.05); }
+.crow .la .k { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+.crow.hidden { display: none; }
+.code-empty { padding: 40px; text-align: center; color: var(--tx-3); }
+
+/* ---------------- risk ---------------- */
+.risk-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.risk-table th, .risk-table td { text-align: left; padding: 11px 18px; border-bottom: 1px solid rgba(255,255,255,0.05); vertical-align: top; }
+.risk-table th { font: 11px/1 var(--mono); letter-spacing: 0.08em; color: var(--tx-3); text-transform: uppercase; }
+.risk-table td:first-child { color: var(--tx); width: 30%; }
+.risk-table td:nth-child(2) { color: var(--tx-2); }
+.risk-table code { color: var(--sf); font-size: 11.5px; }
+
+.facts { margin: 0; padding: 14px 18px 14px 36px; color: var(--tx-2); font-size: 12.5px; }
+.facts li { margin: 8px 0; }
+.facts b { color: var(--tx); }
+
+/* ---------------- footer ---------------- */
+.ftr { position: relative; z-index: 1; flex: none; border-top: 1px solid var(--line); padding: 4px 20px; color: var(--tx-3); font-size: 10.5px;
+  display: flex; gap: 7px; flex-wrap: nowrap; overflow: hidden; }
+.ftr > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ftr code { color: var(--tx-2); }
+.dot { opacity: 0.5; }
+
+@media (max-width: 1180px) {
+  /* 窄屏：rail 脱离文档流（覆盖式抽屉），App 只剩 stage 一行；开关挪到 stage 顶部 */
+  .app, .app:not(.rail-off) { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .rail, .stage { grid-column: 1; grid-row: 1; }
+  .app.rail-off .rail { display: none; }
+  /* 窄屏：目录改为覆盖式抽屉，默认收起，不挤占 stage 的高度 */
+  .rail { position: absolute; left: 0; right: 0; top: 0; z-index: 5; border-right: 0;
+    border-bottom: 1px solid var(--line); background: var(--bg-2);
+    max-height: 46vh; padding: 10px 10px 12px 12px; box-shadow: 0 14px 28px rgba(0,0,0,.35); }
+  .rail-toggle.rail-toggle-inline { display: inline-flex; }
+  #rail-toggle-inline { display: inline-flex; }
+  .hdr .rail-toggle { display: none; }
+  .hdr #theme-toggle { display: inline-flex; }
+  .grid-2 { grid-template-columns: 1fr; }
+  .crow { grid-template-columns: 46px minmax(0, 1fr) 240px; }
+  /* 窄屏：左块保持「标题 / kicker+说明」两行，右块按钮+胶囊一行 */
+  /* 窄屏：左块仍是「标题 / AOSP·版本 / 说明」三行且都不换行，右块按钮+胶囊一行 */
+  /* 窄屏：左块独占一整行（标题 / AOSP·版本 / 说明），右块按钮+胶囊另起一行 */
+  .hdr { flex-direction: column; align-items: stretch; gap: 4px; padding: 5px 12px 6px; min-height: 0; flex: 0 0 auto; }
+  .hdr-main { line-height: 1.15; }
+  .hdr-main { justify-content: flex-start; flex: 0 0 auto; }
+  .hdr-right { flex: 0 0 auto; justify-content: flex-end; }
+  .hdr-main { gap: 0; }
+  .hdr h1 { font-size: 14px; max-width: none; flex: 0 1 auto; }
+  /* 窄屏说明只留一行（与桌面一致），避免 header 变高；空间不够时省略 */
+  .hdr .sub { display: block; -webkit-line-clamp: unset; white-space: nowrap; max-width: none; line-height: 1.1; margin: 0; }
+  /* 说明写死为第二行（flex-basis 100% 会撑出多余的行盒高度，这里用百分百换行更稳） */
+  .hdr-meta { display: grid; grid-template-columns: minmax(0, 1fr); align-items: baseline; row-gap: 0; }
+  .hdr-meta .kicker { display: block; max-width: none; font-size: 9.5px; line-height: 1; letter-spacing: 0.06em; }
+  .hdr .sub { font-size: 10px; line-height: 1.2; }
+  .hdr-right { gap: 8px; flex-wrap: nowrap; }
+  .hdr .hdr-stats { overflow-x: auto; scrollbar-width: none; }
+  .hdr .hdr-stats::-webkit-scrollbar { display: none; }
+  .stage { padding: 10px 14px 6px; }
+}
+
+/* code tokens */
+.crow .lc .k { color: #ff9e64; }
+.crow .lc .s { color: #9ece6a; }
+.crow .lc .c1 { color: #5f6b7a; font-style: italic; }
+.crow .lc .n { color: #7dcfff; }
+.crow .lc .a { color: #bb9af7; }
+
+
+.msg.is-on .band { fill: rgba(255,180,84,0.06); }
+.line-hd { fill: none; }
+
+/* ---------------- inventory ---------------- */
+.inv-bar { display: flex; gap: 10px; align-items: center; padding: 12px 18px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.inv-bar select, .inv-bar input[type="search"] {
+  padding: 7px 10px; border-radius: 7px; border: 1px solid var(--line);
+  background: rgba(0,0,0,0.35); color: var(--tx); font: 12px/1 var(--mono); outline: none;
+}
+.inv-bar input[type="search"] { width: 220px; }
+.inv-bar select:focus, .inv-bar input:focus { border-color: var(--shell); }
+.inv-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; max-height: calc(100vh - 300px); }
+.inv-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.inv-table th { position: sticky; top: 0; background: #0a0e15; text-align: left; padding: 9px 14px;
+  font: 10.5px/1.4 var(--mono); letter-spacing: 0.06em; color: var(--tx-3); border-bottom: 1px solid var(--line); }
+.inv-table td { padding: 8px 14px; border-bottom: 1px solid rgba(255,255,255,0.04); vertical-align: top; }
+.inv-table tr.row:hover { background: rgba(255,255,255,0.035); cursor: pointer; }
+.inv-table .fn { font: 12px/1.5 var(--mono); color: var(--tx); }
+.inv-table .fl { color: var(--tx-3); font: 10.5px/1.5 var(--mono); }
+.inv-table .rg { font: 11px/1.5 var(--mono); color: var(--tx-2); white-space: nowrap; }
+.inv-table .act-hd { width: 82px; }
+.inv-table td.act { text-align: right; }
+.inv-table button.go-code, .inv-table button.go-card {
+  appearance: none; cursor: pointer; white-space: nowrap;
+  font: 11px/1 var(--mono); padding: 5px 9px; border-radius: 6px;
+  border: 1px solid rgba(255,180,84,0.45); background: rgba(255,180,84,0.10); color: var(--wms);
+}
+.inv-table button.go-code:hover { background: rgba(255,180,84,0.20); }
+.inv-table button.go-card {
+  border-color: var(--line-2); background: rgba(255,255,255,0.03); color: var(--tx-2);
+}
+.inv-table button.go-card:hover { color: var(--tx); border-color: var(--wms); }
+.badge { display: inline-block; padding: 1px 7px; border-radius: 5px; font: 10.5px/1.6 var(--mono); border: 1px solid; }
+.badge.covered { color: #26292e; background: var(--wms); border-color: var(--wms); font-weight: 600; }
+.badge.partial { color: var(--wms); border-color: rgba(255,180,84,0.4); background: rgba(255,180,84,0.08); }
+.badge.uncovered { color: var(--tx-3); border-color: var(--line); }
+.card-row td { background: rgba(255,255,255,0.02); }
+.card-box { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 10px 18px; font-size: 12px; color: var(--tx-2); }
+.card-box .k { color: var(--tx-3); font: 10px/1.4 var(--mono); letter-spacing: 0.08em; display: block; }
+.card-box .wide { grid-column: 1 / -1; }
+.card-box b { color: var(--tx); font-weight: 600; }
+@media (max-width: 1180px) { .card-box { grid-template-columns: 1fr 1fr; } }
+
+/* 时序图：面板撑满 stage 剩余高度，图在容器内缩放/平移，不再另设 max-height */
+#diagram-seq.zoom-wrap { max-height: none; overflow: hidden; }
+
+/* ---------------- deep read ---------------- */
+.scenario { display: flex; gap: 0; align-items: stretch; overflow-x: auto; border: 1px solid var(--line);
+  border-radius: 12px; margin-bottom: 14px; background: linear-gradient(90deg, rgba(255,180,84,0.05), transparent 55%); }
+.scenario .ev { min-width: 150px; padding: 10px 14px; border-right: 1px dashed rgba(255,255,255,0.06); }
+.scenario .ev:last-child { border-right: 0; }
+.scenario .t { font: 11px/1.4 var(--mono); color: var(--wms); }
+.scenario .l { font-size: 12px; color: var(--tx); margin-top: 3px; }
+.scenario .d { font-size: 10.5px; color: var(--tx-3); margin-top: 2px; line-height: 1.45; }
+
+.deep-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.navbtn { appearance: none; border: 1px solid var(--line); background: rgba(255,255,255,0.03); color: var(--tx-2);
+  border-radius: 7px; padding: 7px 12px; font: 12px/1 var(--mono); cursor: pointer; }
+.navbtn:hover { border-color: var(--line-2); color: var(--tx); }
+.deep-progress { font: 11.5px/1 var(--mono); color: var(--tx-3); flex: 1; text-align: center; }
+
+.deep-wrap { display: grid; grid-template-columns: minmax(0,1fr) 300px; gap: 18px; align-items: start; }
+.scenario, .deep-bar { flex: none; }
+.deep-body { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); padding: 26px 30px 34px; }
+.deep-body .kicker { font: 11px/1.4 var(--mono); letter-spacing: 0.1em; color: var(--wms); }
+.deep-body h1 { margin: 8px 0 6px; font-size: 25px; letter-spacing: -0.01em; }
+.deep-body .tldr { margin: 0 0 22px; font-size: 15px; line-height: 1.75; color: var(--tx); border-left: 2px solid var(--wms); padding-left: 14px; }
+.deep-body h2 { margin: 26px 0 10px; font-size: 13px; letter-spacing: 0.06em; color: var(--tx-3); font-weight: 600;
+  text-transform: uppercase; font-family: var(--mono); }
+.deep-body p { margin: 8px 0; color: var(--tx-2); line-height: 1.85; }
+.deep-body .why { font-size: 14px; color: var(--tx); line-height: 1.85; }
+.deep-body ol.walk { margin: 6px 0 0; padding-left: 0; list-style: none; counter-reset: w; }
+.deep-body ol.walk li { position: relative; padding: 10px 0 12px 38px; border-bottom: 1px dashed rgba(255,255,255,0.06); counter-increment: w; }
+.deep-body ol.walk li::before { content: counter(w); position: absolute; left: 0; top: 10px; width: 22px; height: 22px;
+  border-radius: 50%; border: 1px solid var(--line-2); color: var(--wms); font: 11px/22px var(--mono); text-align: center; }
+.deep-body ol.walk .call { font: 12.5px/1.6 var(--mono); color: var(--tx); }
+.deep-body ol.walk .ref { display: inline-block; margin-left: 8px; font: 10.5px/1.6 var(--mono); color: var(--shell);
+  border: 1px solid rgba(51,214,192,0.25); background: rgba(51,214,192,0.06); border-radius: 5px; padding: 0 6px; }
+.deep-body ol.walk .what { margin-top: 4px; font-size: 13px; color: var(--tx-2); }
+.deep-body table.state { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 6px; }
+.deep-body table.state th, .deep-body table.state td { text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(255,255,255,0.05); vertical-align: top; }
+.deep-body table.state th { font: 10.5px/1.4 var(--mono); color: var(--tx-3); letter-spacing: 0.06em; }
+.deep-body table.state code { color: var(--tx); font: 11.5px/1.5 var(--mono); }
+.deep-body .threads { font-size: 13px; color: var(--tx-2); border-left: 2px solid var(--shell); padding-left: 12px; }
+.deep-body ul.plain { margin: 6px 0; padding-left: 18px; color: var(--tx-2); font-size: 13px; }
+.deep-body ul.plain li { margin: 6px 0; line-height: 1.7; }
+.deep-body .next { margin-top: 26px; padding: 12px 14px; border-radius: 10px; border: 1px solid rgba(255,180,84,0.25);
+  background: rgba(255,180,84,0.06); color: var(--tx); font-size: 13px; }
+.deep-body .concept { display: inline-block; margin: 4px 8px 0 0; padding: 4px 9px; border-radius: 6px;
+  border: 1px solid var(--line); background: rgba(255,255,255,0.03); font-size: 12px; color: var(--tx-2); }
+.deep-body .concept b { color: var(--tx); font-weight: 600; }
+.deep-body .missing { color: var(--tx-3); font-size: 13px; }
+.deep-body abbr.term { text-decoration: none; border-bottom: 1px dotted var(--shell); cursor: help; }
+.deep-side { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 14px; position: sticky; top: 10px;
+  max-height: calc(100vh - 260px); overflow: auto; }
+.deep-side .side-hd { font-size: 12px; color: var(--tx); margin-bottom: 8px; }
+.deep-side dl { margin: 0; }
+.deep-side dt { font: 11.5px/1.6 var(--mono); color: var(--shell); margin-top: 8px; }
+.deep-side dd { margin: 2px 0 0; font-size: 11.5px; color: var(--tx-3); line-height: 1.6; }
+.branch-tbl { margin-top: 8px; font-size: 12.5px; }
+.branch-tbl .row { display: grid; grid-template-columns: 1.1fr 1.2fr 1fr; gap: 10px; padding: 8px 0; border-bottom: 1px dashed rgba(255,255,255,0.06); }
+.branch-tbl .row.head { color: var(--tx-3); font: 10.5px/1.4 var(--mono); letter-spacing: 0.06em; }
+.branch-tbl .cond { color: var(--tx); font: 11.5px/1.6 var(--mono); }
+.branch-tbl .then { color: var(--tx-2); }
+.branch-tbl .eff { color: var(--tx-3); }
+@media (max-width: 1180px) { .deep-wrap { grid-template-columns: 1fr; } .deep-side { position: relative; } }
+
+/* learning path */
+.lp { padding: 8px 18px 14px; }
+.lp-row { display: grid; grid-template-columns: 80px 1fr 1.4fr; gap: 12px; padding: 9px 0; border-bottom: 1px dashed rgba(255,255,255,0.06); font-size: 12.5px; }
+.lp-row:last-child { border-bottom: 0; }
+.lp-t { font: 11px/1.6 var(--mono); color: var(--wms); }
+.lp-g { color: var(--tx); }
+.lp-r { color: var(--tx-3); }
+
+
+/* ============================ light theme ============================ */
+[data-theme="light"] {
+  --bg: #f3efe5;
+  --bg-2: #e9e2d4;
+  --panel: #fcf9f1;
+  --panel-2: #f4ede0;
+  --line: rgba(62, 50, 34, 0.15);
+  --line-2: rgba(62, 50, 34, 0.28);
+  --tx: #2b2620;
+  --tx-2: #564f42;
+  --tx-3: #7d7362;
+  --wms: #9a5900;
+  --shell: #0a7365;
+  --app: #24589f;
+  --sf: #61419c;
+  --code: #2f2a22;
+  --panel-solid: rgba(251, 247, 238, 0.92);
+  --accent: #24589f;
+}
+[data-theme="light"] body {
+  background: radial-gradient(1100px 520px at 16% -12%, rgba(176, 116, 30, 0.075), transparent 62%),
+              radial-gradient(900px 460px at 92% 0%, rgba(10, 115, 101, 0.05), transparent 58%),
+              var(--bg);
+}
+[data-theme="light"] .bg-grid {
+  background-image: linear-gradient(rgba(62, 50, 34, 0.055) 1px, transparent 1px),
+                    linear-gradient(90deg, rgba(62, 50, 34, 0.055) 1px, transparent 1px);
+}
+[data-theme="light"] .hdr { background: rgba(243, 239, 229, 0.78); }
+[data-theme="light"] .stat {
+  background: linear-gradient(180deg, #fdfaf3, #f1eada);
+  box-shadow: 0 1px 0 rgba(62, 50, 34, 0.06);
+}
+[data-theme="light"] .step:hover { background: rgba(62, 50, 34, 0.05); }
+[data-theme="light"] .step.is-on { background: #fdfaf3; border-color: var(--line-2); box-shadow: 0 1px 3px rgba(62, 50, 34, 0.10); }
+[data-theme="light"] .step .n { color: var(--tx-3); }
+[data-theme="light"] .step .t { color: var(--tx-2); }
+[data-theme="light"] .chip { background: #fdfaf3; }
+[data-theme="light"] .chip.is-on { color: #ffffff; background: var(--wms); border-color: var(--wms); }
+[data-theme="light"] .navbtn { background: #fdfaf3; }
+[data-theme="light"] .code-tools input[type="search"],
+[data-theme="light"] .inv-bar select,
+[data-theme="light"] .inv-bar input[type="search"] { background: #fdfaf3; }
+[data-theme="light"] .code-wrap { background: #faf6eb; }
+[data-theme="light"] .crow:hover { background: rgba(62, 50, 34, 0.05); }
+[data-theme="light"] .crow.has-note { background: rgba(62, 50, 34, 0.026); }
+[data-theme="light"] .crow.is-focus { background: rgba(196, 124, 22, 0.10); }
+[data-theme="light"] .crow .ln { color: #a9a08c; border-right-color: var(--line); }
+[data-theme="light"] .crow .la { border-left-color: var(--line); color: var(--tx-2); }
+[data-theme="light"] .crow .lc .k { color: #9a3f00; }
+[data-theme="light"] .crow .lc .s { color: #2c6f2c; }
+[data-theme="light"] .crow .lc .c1 { color: #948b78; }
+[data-theme="light"] .crow .lc .n { color: #0a6c9e; }
+[data-theme="light"] .crow .lc .a { color: #7133a8; }
+[data-theme="light"] .inv-table th { background: #efe8d8; }
+[data-theme="light"] .inv-table tr.row:hover { background: rgba(62, 50, 34, 0.045); }
+[data-theme="light"] .card-row td { background: #f9f4e8; }
+[data-theme="light"] .badge.covered { color: #ffffff; background: var(--wms); border-color: var(--wms); }
+[data-theme="light"] .inv-table button.go-code { background: rgba(154,89,0,0.10); border-color: rgba(154,89,0,0.42); color: var(--wms); }
+[data-theme="light"] .inv-table button.go-code:hover { background: rgba(154,89,0,0.18); }
+[data-theme="light"] .inv-table button.go-card { background: rgba(14,24,38,0.04); border-color: var(--line-2); }
+[data-theme="light"] .badge.partial { color: #8a5200; background: rgba(154, 89, 0, 0.10); }
+[data-theme="light"] .scenario { background: linear-gradient(90deg, rgba(176, 116, 30, 0.06), transparent 55%); }
+[data-theme="light"] .scenario .ev { border-right-color: var(--line); }
+[data-theme="light"] .deep-body .concept { background: #f7f1e4; }
+[data-theme="light"] .ref { background: #f7f1e4; }
+[data-theme="light"] .deep-body .next { background: rgba(196, 124, 22, 0.08); }
+[data-theme="light"] .theme-toggle { background: #fdfaf3; }
+[data-theme="light"] .theme-toggle .ico-moon { display: none; }
+[data-theme="light"] .theme-toggle .ico-sun { display: block; }
+
+/* SVG 在亮色下的适配 */
+[data-theme="light"] .halo { stroke: #f3efe5; }
+[data-theme="light"] .band { fill: rgba(14, 24, 38, 0.022); }
+[data-theme="light"] .msg.is-on .band { fill: rgba(196, 124, 22, 0.09); }
+[data-theme="light"] .grp { fill: rgba(253, 249, 241, 0.65); stroke-opacity: 0.7; }
+[data-theme="light"] .box rect { fill: #fdfaf3; stroke: rgba(62, 50, 34, 0.18); }
+[data-theme="light"] .bx { fill: var(--tx); }
+[data-theme="light"] .bs { fill: var(--tx-3); }
+[data-theme="light"] .lane-hd { fill: #fdfaf3; }
+[data-theme="light"] .lane-vl { opacity: 0.62; }
+[data-theme="light"] .cls rect { fill: #fdfaf3; }
+[data-theme="light"] .cm { fill: var(--tx-2); }
+[data-theme="light"] .rel { stroke: rgba(14, 24, 38, 0.22); }
+[data-theme="light"] .fproc { fill: #fdfaf3; stroke: rgba(62, 50, 34, 0.18); }
+[data-theme="light"] .fterm { fill: rgba(196, 124, 22, 0.10); }
+[data-theme="light"] .fd { fill: rgba(10, 115, 101, 0.07); }
+[data-theme="light"] .fedge { stroke: rgba(14, 24, 38, 0.30); }
+[data-theme="light"] .edge.edge-binder, [data-theme="light"] .msg.msg-binder line,
+[data-theme="light"] .msg.msg-binder path { stroke: #a86400; }
+[data-theme="light"] .edge.edge-oneway, [data-theme="light"] .msg.msg-oneway line,
+[data-theme="light"] .msg.msg-oneway path { stroke: #6f44a8; }
+[data-theme="light"] .edge.edge-callback, [data-theme="light"] .msg.msg-callback line,
+[data-theme="light"] .msg.msg-callback path { stroke: #0a7365; }
+[data-theme="light"] .edge.edge-call, [data-theme="light"] .msg.msg-call line,
+[data-theme="light"] .msg.msg-call path { stroke: #5f6b7a; }
+[data-theme="light"] .msg.msg-state line, [data-theme="light"] .msg.msg-state path { stroke: #8a5200; }
+[data-theme="light"] .ml { fill: var(--tx-2); }
+[data-theme="light"] .el { fill: var(--tx-2); }
+[data-theme="light"] .fn { fill: var(--tx); }
+
+/* 语义色在亮色下加深（只作用于文字，避免染到容器矩形） */
+[data-theme="light"] .grp-label.grp-wms, [data-theme="light"] .lane-t.lane-WMS,
+[data-theme="light"] .cn.side-WMS { fill: #8a5200; }
+[data-theme="light"] .grp-label.grp-app, [data-theme="light"] .lane-t.lane-APP,
+[data-theme="light"] .cn.side-APP { fill: #24589f; }
+[data-theme="light"] .grp-label.grp-shell, [data-theme="light"] .lane-t.lane-SHELL,
+[data-theme="light"] .cn.side-SHELL { fill: #0a7365; }
+[data-theme="light"] .grp-label.grp-sf, [data-theme="light"] .lane-t.lane-SF,
+[data-theme="light"] .cn.side-SF { fill: #61419c; }
+[data-theme="light"] .cn.side-AIDL { fill: #4c5766; }
+[data-theme="light"] .grp.grp-wms, [data-theme="light"] .lane-hd.lane-WMS { stroke: #9a5900; }
+[data-theme="light"] .grp.grp-app, [data-theme="light"] .lane-hd.lane-APP { stroke: #24589f; }
+[data-theme="light"] .grp.grp-shell, [data-theme="light"] .lane-hd.lane-SHELL { stroke: #0a7365; }
+[data-theme="light"] .grp.grp-sf, [data-theme="light"] .lane-hd.lane-SF { stroke: #61419c; }
+[data-theme="light"] .cls.side-WMS rect { stroke: #9a5900; }
+[data-theme="light"] .cls.side-SHELL rect { stroke: #0a7365; }
+[data-theme="light"] .cls.side-AIDL rect { stroke: #7b8798; }
+[data-theme="light"] .cls.side-APP rect { stroke: #24589f; }
+[data-theme="light"] .cls.side-SF rect { stroke: #61419c; }
+
+/* header 上的主题按钮 */
+.hdr-right { display: flex; align-items: center; gap: 10px; flex: none; }
+.theme-toggle {
+  white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px;
+  border-radius: 999px; border: 1px solid var(--line); color: var(--tx-2);
+  background: rgba(255, 255, 255, 0.04); cursor: pointer; font: 12px/1 inherit;
+  transition: border-color .15s, color .15s, background .15s;
+}
+.theme-toggle:hover { border-color: var(--line-2); color: var(--tx); }
+.theme-toggle svg { width: 12px; height: 12px; }
+.theme-toggle .ico-moon { display: block; }
+.theme-toggle .ico-sun { display: none; }
+.theme-toggle svg path, .theme-toggle svg circle, .theme-toggle svg rect { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+.theme-toggle .ico-moon path { fill: currentColor; stroke: none; }
+@media (max-width: 1180px) { .hdr-right { flex-wrap: wrap; justify-content: flex-end; } }
+
+/* 目录开关：宽屏放 header，窄屏放 stage 顶部（那时 rail 已经堆到页面上方） */
+.rail-toggle { flex: none; }
+.rail-toggle[aria-pressed="false"] { color: var(--tx-3); border-style: dashed; }
+.rail-toggle[aria-pressed="false"] .ico-panel { opacity: .55; }
+/* 与 .rail-toggle 同名的按钮共享样式，这里显式提高优先级，不受源码顺序影响 */
+.rail-toggle.rail-toggle-inline { display: none; padding: 6px 10px; font: 12px/1 inherit; align-self: center; }
+
+/* ---------------- file tree ---------------- */
+.files-bar { display: flex; gap: 10px; align-items: center; padding: 12px 18px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.files-bar input[type="search"] { width: 260px; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--line);
+  background: rgba(0,0,0,0.35); color: var(--tx); font: 12px/1 var(--mono); outline: none; }
+[data-theme="light"] .files-bar input[type="search"] { background: #fdfaf3; }
+.files-wrap { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr); gap: 0; flex: 1 1 auto; min-height: 0; }
+.tree { padding: 10px 8px 18px 14px; font: 12px/1.9 var(--mono); overflow: auto; min-height: 0; max-height: calc(100vh - 300px); }
+.tnode { white-space: nowrap; }
+.tnode .row { display: flex; align-items: center; gap: 8px; padding: 1px 6px; border-radius: 6px; cursor: pointer; }
+.tnode .row:hover { background: rgba(255,255,255,0.05); }
+[data-theme="light"] .tnode .row:hover { background: rgba(14,24,38,0.05); }
+.tnode .caret { width: 12px; color: var(--tx-3); flex: none; }
+.tnode .ico { width: 14px; height: 14px; flex: none; opacity: .85; }
+.tnode .nm { color: var(--tx); }
+.tnode.dir > .row .nm { color: var(--tx-2); }
+.tnode .meta { color: var(--tx-3); font-size: 10.5px; }
+.tnode .badge-mini { font: 10px/1.6 var(--mono); padding: 0 5px; border-radius: 4px; border: 1px solid var(--line); color: var(--tx-3); }
+.tnode .badge-mini.hit { color: var(--wms); border-color: rgba(255,180,84,0.35); }
+.tnode .badge-mini.p0 { color: var(--shell); border-color: rgba(51,214,192,0.35); }
+.tnode .children { margin-left: 16px; border-left: 1px dashed rgba(255,255,255,0.10); padding-left: 8px; }
+[data-theme="light"] .tnode .children { border-left-color: rgba(14,24,38,0.12); }
+.tnode.collapsed > .children { display: none; }
+.tnode.sel > .row { background: rgba(255,180,84,0.12); }
+[data-theme="light"] .tnode.sel > .row { background: rgba(196,124,22,0.12); }
+.tnode.hidden { display: none; }
+.file-detail { border-left: 1px solid var(--line); padding: 14px 18px; overflow: auto; min-height: 0; max-height: calc(100vh - 300px); font-size: 12.5px; }
+.file-detail h3 { margin: 0 0 4px; font-size: 13.5px; font-family: var(--mono); word-break: break-all; }
+.file-detail .fp { color: var(--tx-3); font: 10.5px/1.6 var(--mono); word-break: break-all; margin-bottom: 10px; }
+.file-detail dt { color: var(--tx-3); font: 10px/1.6 var(--mono); letter-spacing: .08em; margin-top: 12px; }
+.file-detail dd { margin: 2px 0 0; color: var(--tx-2); }
+.file-detail .chip-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.file-detail .stepchip { font: 11px/1.6 var(--mono); padding: 1px 8px; border-radius: 5px; border: 1px solid var(--line-2);
+  background: rgba(255,255,255,0.035); color: var(--tx-2); cursor: pointer; }
+[data-theme="light"] .file-detail .stepchip { background: #fdfaf3; }
+.file-detail .stepchip:hover { border-color: var(--wms); color: var(--wms); }
+.file-detail .meth { font: 11.5px/1.7 var(--mono); color: var(--tx-2); }
+.file-detail .meth b { color: var(--tx); font-weight: 500; }
+@media (max-width: 1180px) { .files-wrap { grid-template-columns: 1fr; } .file-detail { border-left: 0; border-top: 1px solid var(--line); } }
+
+/* ---------------- detailed diagrams ---------------- */
+.rowband { fill: rgba(255,255,255,0.035); }
+[data-theme="light"] .rowband { fill: rgba(14,24,38,0.028); }
+.rn { font: 600 12px/1 var(--mono); fill: var(--tx); letter-spacing: .04em; }
+.rnote { font-size: 10.5px; fill: var(--tx-3); }
+.colhd { fill: rgba(255,255,255,0.055); }
+[data-theme="light"] .colhd { fill: #fdfaf3; }
+.colt { font: 600 11.5px/1.2 -apple-system, sans-serif; }
+.colseam { stroke: rgba(255,255,255,0.12); stroke-dasharray: 3 7; }
+[data-theme="light"] .colseam { stroke: rgba(14,24,38,0.10); }
+.anode rect { fill: rgba(255,255,255,0.07); }
+[data-theme="light"] .anode rect { fill: #fdfaf3; }
+.anl { font-size: 11.5px; fill: var(--tx); font-family: var(--mono); }
+.ans { font-size: 10px; fill: var(--tx-3); }
+.ant { font: 9.5px/1 var(--mono); fill: var(--tx-3); text-anchor: end; }
+.anb { font: 9.5px/1 var(--mono); fill: var(--wms); }
+.aedge { fill: none; stroke-width: 1.4; opacity: 1; }
+.ael { font-size: 10px; fill: var(--tx-2); }
+.aed { font-size: 9.5px; fill: var(--tx-3); font-family: var(--mono); }
+.lg { font: 9.5px/1 var(--mono); fill: var(--tx-3); }
+.phasebar { fill: rgba(255,255,255,0.05); }
+[data-theme="light"] .phasebar { fill: rgba(62, 50, 34, 0.06); }
+.phasebar-t { font: 600 10.5px/1 var(--mono); fill: var(--tx-2); letter-spacing: .04em; }
+.md { font-size: 9.5px; fill: var(--tx-3); font-family: var(--mono); }
+.blockmark { fill: rgba(255,107,107,0.10); stroke: rgba(255,107,107,0.45); }
+.blockmark-t { font-size: 9.5px; fill: #ff8b8b; text-anchor: middle; }
+[data-theme="light"] .blockmark { fill: rgba(200,40,40,0.07); }
+[data-theme="light"] .blockmark-t { fill: #b03030; }
+.region { fill: rgba(255,255,255,0.012); stroke: rgba(255,255,255,0.10); stroke-dasharray: 5 6; }
+[data-theme="light"] .region { fill: rgba(253, 249, 241, 0.65); stroke: rgba(62, 50, 34, 0.18); }
+.region-t { font: 600 11.5px/1 var(--mono); fill: var(--tx-3); letter-spacing: .04em; }
+.fnote { font-size: 9.5px; fill: var(--tx-3); }
+
+/* ============================ 满屏高度（各视图分配剩余高度） ============================
+   规则：header / footer 固定；.stage 吃掉剩余高度；视图内部有「主滚动区」的，用 flex:1 + min-height:0；
+   整块滚动的视图加 .view-scroll（由 app.js 的 setTab 按视图自动打标）。 */
+.view > .panel > .panel-hd { flex: none; }
+
+/* 方法清单：表格区独占剩余高度，表头吸附 */
+#view-methods .inv-bar { flex: none; }
+
+/* 文件结构：树与详情两栏各自滚动 */
+#view-files .files-bar { flex: none; }
+#view-files .tree, #view-files .file-detail { max-height: none; }
+
+/* 代码逐行：代码区吃掉剩余高度 */
+#view-code .code-wrap { flex: 1 1 auto; min-height: 0; max-height: none; }
+
+/* 精读：进度条固定，正文与术语表随 .view-scroll 一起滚 */
+#view-deep .deep-side { top: 0; }
+
+/* 轻微滚动条样式（内部滚动区） */
+.stage ::-webkit-scrollbar { width: 8px; height: 8px; }
+.stage ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 8px; }
+[data-theme="light"] .stage ::-webkit-scrollbar-thumb { background: rgba(62,50,34,0.16); }
+
+
+/* ================= 模型页正文（套 wiki 变量） ================= */
+.model-toc { padding: 2px 0 24px; }
+.model-toc a { display: block; padding: 5px 10px 5px 12px; border-left: 2px solid transparent;
+  color: var(--tx-2); font-size: 12.5px; line-height: 1.55; text-decoration: none; overflow-wrap: anywhere; }
+.model-toc a:hover { color: var(--tx); background: rgba(255,255,255,.04); }
+[data-theme="light"] .model-toc a:hover { background: rgba(62,50,34,.05); }
+.model-toc a.lv3 { padding-left: 24px; font-size: 12px; color: var(--tx-3); }
+.model-toc a.active { border-left-color: var(--wms); color: var(--tx); background: rgba(255,180,84,.08); }
+
+.model-doc { padding: 22px 30px 34px; overflow-x: clip; }
+/* 原页面用绝对定位摆的时间轴/画板：在 wiki 里按容器宽度收住，不撑破面板 */
+.model-doc .board, .model-doc .board-body, .model-doc .board-wrap, .model-doc .pins,
+.model-doc .ruler, .model-doc .lanes, .model-doc .sv-lanes, .model-doc .fp-grid,
+.model-doc .fp-stepwrap, .model-doc .fp-procwrap, .model-doc .playhead {
+  max-width: 100%; min-width: 0;
+}
+.model-doc .d, .model-doc .snp-note { max-width: 100%; }
+.model-doc [style*="min-width"] { min-width: 0 !important; }
+.model-doc > :first-child { margin-top: 0; }
+.model-doc h1 { margin: 0 0 6px; font-size: 24px; line-height: 1.3; letter-spacing: -.01em; color: var(--tx); }
+.model-doc h2 { margin: 30px 0 10px; padding-top: 20px; border-top: 1px solid var(--line);
+  font-size: 19px; font-weight: 600; letter-spacing: 0; color: var(--tx); text-transform: none; font-family: inherit; }
+.model-doc h3 { margin: 22px 0 8px; font-size: 15.5px; font-weight: 600; color: var(--tx); letter-spacing: 0; text-transform: none; }
+.model-doc h4 { margin: 16px 0 6px; font-size: 13.5px; color: var(--tx-2); }
+.model-doc p { margin: 9px 0; color: var(--tx-2); line-height: 1.85; }
+.model-doc strong, .model-doc b { color: var(--tx); }
+.model-doc em { color: var(--shell); font-style: normal; }
+.model-doc ul, .model-doc ol { margin: 8px 0; padding-left: 22px; color: var(--tx-2); }
+.model-doc li { margin: 4px 0; line-height: 1.75; }
+.model-doc blockquote { margin: 14px 0; padding: 10px 16px; border-left: 3px solid var(--wms);
+  background: rgba(255,180,84,.07); border-radius: 0 8px 8px 0; color: var(--tx-2); }
+[data-theme="light"] .model-doc blockquote { background: rgba(138,82,0,.07); }
+.model-doc code { font: 12.5px/1.6 var(--mono); background: #191c21; padding: 1px 5px; border-radius: 4px; color: var(--tx); }
+[data-theme="light"] .model-doc code { background: #f3ecdf; }
+.model-doc pre { position: relative; background: #191c21; border: 1px solid var(--line); border-radius: 12px;
+  padding: 14px 16px; overflow: auto; margin: 14px 0; }
+[data-theme="light"] .model-doc pre { background: #faf6eb; }
+.model-doc pre code { background: none; padding: 0; font-size: 12.5px; line-height: 1.75; }
+.model-doc hr { border: 0; border-top: 1px solid var(--line); margin: 24px 0; }
+.model-doc a { color: var(--wms); }
+.model-doc a:hover { text-decoration: underline; }
+.model-doc img, .model-doc svg { max-width: 100%; height: auto; }
+.model-doc svg { display: block; margin: 14px auto; }
+.model-doc .table-wrap { overflow: auto; margin: 14px 0; border: 1px solid var(--line); border-radius: 12px; }
+.model-doc table { border-collapse: collapse; width: 100%; font-size: 13px; }
+.model-doc th, .model-doc td { border-bottom: 1px solid var(--line); padding: 8px 12px; text-align: left; vertical-align: top; }
+.model-doc th { background: var(--panel-2); color: var(--tx); font-weight: 600; }
+.model-doc tr:last-child td { border-bottom: 0; }
+
+/* 模型页原有的语义组件：只把颜色/圆角/字号对齐到 wiki 变量，保留结构 */
+.model-doc .card, .model-doc .panel, .model-doc .box, .model-doc .note-card, .model-doc .note,
+.model-doc .lane, .model-doc .stage-card, .model-doc .sec, .model-doc .wrap, .model-doc .wrap-wide {
+  max-width: none;
+}
+.model-doc .card, .model-doc .note-card, .model-doc .note, .model-doc .box {
+  border: 1px solid var(--line); border-radius: 12px; background: var(--panel-2);
+  padding: 14px 16px; margin: 14px 0;
+}
+.model-doc .card h3, .model-doc .card h4 { margin-top: 0; }
+.model-doc .chip, .model-doc .pill, .model-doc .tag {
+  display: inline-block; font: 10.5px/1.8 var(--mono); padding: 0 8px; border-radius: 5px;
+  border: 1px solid var(--line); color: var(--tx-3); margin: 0 6px 6px 0;
+}
+.model-doc .eyebrow, .model-doc .kicker, .model-doc .sec-eyebrow, .model-doc .k {
+  font: 10.5px/1.5 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--tx-3);
+}
+
+/* 两个 topic 之外的小组件（阶段切换、时间轴）在 wiki 内的可读性 */
+.model-doc .grid, .model-doc .grid-2, .model-doc .cards, .model-doc .lanes, .model-doc .timeline,
+.model-doc .boundary, .model-doc .latency-grid, .model-doc .stage-grid, .model-doc .jank-grid,
+.model-doc .observe-grid, .model-doc .stat-grid { display: grid; gap: 12px; }
+.model-doc .grid, .model-doc .grid-2, .model-doc .cards, .model-doc .lanes, .model-doc .boundary,
+.model-doc .stage-grid, .model-doc .jank-grid, .model-doc .observe-grid, .model-doc .stat-grid {
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+}
+.model-doc .timeline { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+.model-doc .latency-grid { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); }
+.model-doc .rail-row { display: grid; grid-template-columns: 30px 170px 1fr; gap: 10px; align-items: center;
+  padding: 9px 0; border-bottom: 1px solid var(--line); }
+.model-doc .row { display: grid; grid-template-columns: minmax(120px, 40%) 1fr; gap: 10px; padding: 6px 0;
+  border-bottom: 1px dashed rgba(255,255,255,.06); font-size: 12.5px; }
+[data-theme="light"] .model-doc .row { border-bottom-color: var(--line); }
+.model-doc .tick, .model-doc .flow-step, .model-doc .metric, .model-doc .warn-item, .model-doc .kp,
+.model-doc .obs, .model-doc .rung, .model-doc .op, .model-doc .chain div, .model-doc .stage-main {
+  border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); padding: 10px 12px;
+}
+.model-doc .tick.active, .model-doc .is-active { border-color: var(--wms); background: rgba(255,180,84,.10); }
+.model-doc .flow-strip { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); margin: 14px 0; }
+.model-doc .budget, .model-doc .formula { font: 12px/1.7 var(--mono); color: var(--tx-2);
+  border: 1px dashed var(--line-2); border-radius: 10px; padding: 10px 12px; margin: 14px 0; }
+.model-doc .bar { height: 8px; border-radius: 4px; background: linear-gradient(90deg, var(--wms), var(--shell)); }
+.model-doc .snp, .model-doc .snippet, .model-doc pre.code { background: #191c21; color: var(--code);
+  border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; font: 12px/1.7 var(--mono); overflow: auto; }
+[data-theme="light"] .model-doc .snp, [data-theme="light"] .model-doc .snippet,
+[data-theme="light"] .model-doc pre.code { background: #faf6eb; color: #2b2620; }
+.model-doc details { border-top: 1px solid var(--line); }
+.model-doc summary { padding: 11px 0; cursor: pointer; font-weight: 600; color: var(--tx); }
+
+/* 原模型的调用链 / 徽标等行内块：在 wiki 正文宽度内允许换行，避免横向溢出 */
+.model-doc .callchain, .model-doc .flow-strip, .model-doc .chips, .model-doc .tags,
+.model-doc .chiprow, .model-doc .hero-meta { display: flex !important; flex-wrap: wrap !important;
+  align-items: center; gap: 6px; min-width: 0; }
+.model-doc .cc, .model-doc .arr, .model-doc .chip, .model-doc .tag, .model-doc .pill {
+  max-width: 100%; min-width: 0; overflow-wrap: anywhere; white-space: normal !important;
+}
+.model-doc .cc { font: 11.5px/1.6 var(--mono); padding: 2px 8px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--tx-2); }
+.model-doc .arr { color: var(--tx-3); }
+.model-doc pre, .model-doc table, .model-doc .snp, .model-doc .snippet { max-width: 100%; }
+.model-doc .wrap, .model-doc .wrap-wide, .model-doc section, .model-doc .section,
+.model-doc .band, .model-doc .stage, .model-doc .stage-card { max-width: 100%; min-width: 0; box-sizing: border-box; }
+
+/* 章节内的「查看原模型」入口 */
+.model-hint { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 12px 30px 0;
+  font: 11.5px/1.6 var(--mono); color: var(--tx-3); }
+.model-hint a { color: var(--shell); text-decoration: none; }
+.model-hint a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<div class="bg-grid" aria-hidden="true"></div>
+
+<header class="hdr">
+  <div class="hdr-main">
+    <h1>App VSYNC 后，TRAVERSAL 到底做了什么？</h1>
+    <div class="hdr-meta">
+      <div class="kicker">AOSP · android17-release · 模型文档</div>
+      <p class="sub">Traversal 是 APP 把前面阶段产生的状态变化变成 View 树工作的一段：它检查窗口和 Surface，决定是否 relayout，执行 measure、layout、PreDraw 和 draw，并把结果交给后续渲染。</p>
+    </div>
+  </div>
+  <div class="hdr-right">
+    <button class="theme-toggle" id="theme-toggle" type="button" aria-pressed="false" title="切换亮/暗色（快捷键 t）">
+      <svg class="ico-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="ico-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg>
+      <span class="tt-label">亮色</span>
+    </button>
+    <div class="hdr-stats"><div class="stat"><b>状态文档</b><span>类型</span></div><div class="stat"><b>28</b><span>小节</span></div><div class="stat"><b>8K</b><span>正文</span></div></div>
+  </div>
+</header>
+
+<main class="app">
+  <aside class="rail"><div class="phase">返回 <a href="../dist/index.html">站点索引</a> · <a href="index.html">模型索引</a></div>
+<nav class="model-nav" style="display:flex;flex-direction:column;gap:2px;margin-bottom:14px">
+<a class="model-nav-link" href="vsync-pipeline.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">一帧的旅程 · Android 渲染管线可视化（AOSP android17）</a>
+<a class="model-nav-link" href="view-frame-to-display.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">从 App VSync 到屏幕呈现｜Android 图形管线源码图解</a>
+<a class="model-nav-link" href="refresh-to-renderthread.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">一帧之前 · 从 requestLayout 到 RenderThread 接手（AOSP android17）</a>
+<a class="model-nav-link" href="renderthread-pipeline.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">RenderThread 解剖 · 一帧的 GPU 绘制流水线（AOSP android17）</a>
+<a class="model-nav-link" href="surfaceflinger-pipeline.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">SurfaceFlinger 解剖 · 从 Transaction 到扫描输出（AOSP android17）</a>
+<a class="model-nav-link" href="app-vsync-input.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">App VSYNC 后的 INPUT 阶段｜Android 17 源码图解</a>
+<a class="model-nav-link" href="app-vsync-commit.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">App VSYNC 后的 COMMIT｜Android 17 源码图解</a>
+<a class="model-nav-link" href="app-vsync-animation.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">App VSYNC 后的 ANIMATION 阶段｜Android 17 源码图解</a>
+<a class="model-nav-link" href="app-vsync-insets-animation.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">App VSYNC 后的 INSETS_ANIMATION｜Android 17 源码图解</a>
+<a class="model-nav-link is-on" href="app-vsync-traversal.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid var(--wms);color:var(--tx);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">App VSYNC 后的 TRAVERSAL｜Android 17 源码图解</a>
+<a class="model-nav-link" href="app-renderthread-gpu-blast.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">APP 绘制完成后的 RenderThread / GPU / BLAST 流程｜Android 17</a>
+<a class="model-nav-link" href="surfaceflinger-selection-composition.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">SurfaceFlinger / HWC：选择图层、合成与呈现｜Android 17 源码文档</a>
+<a class="model-nav-link" href="input-dispatch-timeout-anr.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Input Dispatch Timeout ANR · AOSP 输入应答模型</a>
+<a class="model-nav-link" href="no-focused-window-anr.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">No Focus ANR · AOSP 焦点等待模型</a>
+<a class="model-nav-link" href="remoteviews-widget-launcher.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">RemoteViews → Widget → Launcher · AOSP 原理模型</a>
+<a class="model-nav-link" href="AOSP_Frame_Rendering_Flow.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Android 一帧的完整旅程：从 invalidate 到屏幕显示</a>
+</nav>
+<div class="phase">本篇目录</div>
+<nav class="model-toc" id="toc"><a class="lv2" href="#traversal-位于-insets-之后-commit-之前">TRAVERSAL 位于 Insets 之后、COMMIT 之前</a>
+<a class="lv3" href="#input">INPUT</a>
+<a class="lv3" href="#animation">ANIMATION</a>
+<a class="lv3" href="#insets_animation">INSETS_ANIMATION</a>
+<a class="lv3" href="#traversal">TRAVERSAL</a>
+<a class="lv3" href="#commit">COMMIT</a>
+<a class="lv3" href="#traversal-不是一个单独的-draw-调用">TRAVERSAL：不是一个单独的 draw 调用</a>
+<a class="lv2" href="#performtraversals-会按条件经过五个主要阶段">performTraversals 会按条件经过五个主要阶段</a>
+<a class="lv3" href="#1-准备窗口">1. 准备窗口</a>
+<a class="lv3" href="#2-relayoutwindow">2. relayoutWindow</a>
+<a class="lv3" href="#3-measure">3. measure</a>
+<a class="lv3" href="#4-layout">4. layout</a>
+<a class="lv3" href="#5-predraw-draw">5. PreDraw / draw</a>
+<a class="lv2" href="#从调度到-view-树工作">从调度到 View 树工作</a>
+<a class="lv2" href="#三个核心阶段的职责不同">三个核心阶段的职责不同</a>
+<a class="lv2" href="#app-可以怎样触发或改变-traversal">APP 可以怎样触发或改变 Traversal</a>
+<a class="lv3" href="#requestlayout-几何变化">requestLayout：几何变化</a>
+<a class="lv3" href="#invalidate-绘制变化">invalidate：绘制变化</a>
+<a class="lv3" href="#布局期间再次请求">布局期间再次请求</a>
+<a class="lv2" href="#traversal-还负责窗口协商和绘制前最后一道门">Traversal 还负责窗口协商和绘制前最后一道门</a>
+<a class="lv3" href="#relayoutwindow">relayoutWindow</a>
+<a class="lv3" href="#dispatchonpredraw">dispatchOnPreDraw</a>
+<a class="lv3" href="#performdraw">performDraw</a>
+<a class="lv2" href="#关键源码摘录与边界">关键源码摘录与边界</a>
+<a class="lv2" href="#traversal-完成不等于-gpu-和屏幕完成">Traversal 完成不等于 GPU 和屏幕完成</a>
+<a class="lv3" href="#traversal-完成">Traversal 完成</a>
+<a class="lv3" href="#renderthread-gpu">RenderThread / GPU</a>
+<a class="lv3" href="#显示完成">显示完成</a></nav></aside>
+  <section class="stage">
+    <div class="step-card is-on">
+      <div class="sc-hd"><span class="sc-n">MODEL</span><h3>App VSYNC 后，TRAVERSAL 到底做了什么？</h3></div>
+      <p>Traversal 是 APP 把前面阶段产生的状态变化变成 View 树工作的一段：它检查窗口和 Surface，决定是否 relayout，执行 measure、layout、PreDraw 和 draw，并把结果交给后续渲染。</p>
+      <div class="refs"><span class="ref"><b>来源</b> docs/Model/app-vsync-traversal</span></div>
+    </div>
+    <div class="view is-on" style="overflow:auto">
+      <div class="panel" style="margin-bottom:0">
+        <div class="panel-hd"><h2>正文</h2><span class="hint"></span></div>
+        <article class="model-doc" id="model-doc">
+<section class="section"><div class="head"><div><div class="eyebrow">01 / FRAME ORDER</div><h2 id="traversal-位于-insets-之后-commit-之前">TRAVERSAL 位于 Insets 之后、COMMIT 之前</h2></div><div class="stamp">Choreographer.java<br>L347–351 · L1204–1211</div></div><p>Choreographer 将 CALLBACK_TRAVERSAL 定义为处理 layout 和 draw 的阶段。它不是“每帧无条件全树重做”，而是 ViewRootImpl 根据 mLayoutRequested、dirty 区域、窗口状态和 PreDraw 结果选择分支。</p><div class="flow"><button class="phase" data-phase="input"><b>01</b><h3 id="input">INPUT</h3><p>输入回调修改状态。</p></button><button class="phase" data-phase="animation"><b>02</b><h3 id="animation">ANIMATION</h3><p>普通动画更新属性。</p></button><button class="phase" data-phase="insets"><b>03</b><h3 id="insets_animation">INSETS_ANIMATION</h3><p>Insets progress 改变窗口状态。</p></button><button class="phase active" data-phase="traversal"><b>04</b><h3 id="traversal">TRAVERSAL</h3><p>把状态变成布局和绘制工作。</p></button><button class="phase" data-phase="commit"><b>05</b><h3 id="commit">COMMIT</h3><p>Traversal 后的应用收尾。</p></button></div><div class="detail" id="phaseDetail"><div><h3 id="traversal-不是一个单独的-draw-调用">TRAVERSAL：不是一个单独的 draw 调用</h3><p>ViewRootImpl.doTraversal 进入 performTraversals。这个方法可能包含窗口 relayout、measure、layout、PreDraw、draw，以及因为布局期间再次 requestLayout 而触发的第二次布局。</p></div><aside><b>当前证据</b><span>CALLBACK_TRAVERSAL 的源码注释是 Handles layout and draw。</span><b style="margin-top:12px">边界</b><span>没有布局请求时，稳定几何可能跳过 measure/layout；没有 dirty 或动画时也可能不绘制。</span></aside></div><div class="notice"><b>核心结论：</b>Traversal 的产物是“本帧 View 树已经完成的几何和绘制准备”，不是 GPU 已完成，也不是屏幕已 present。</div></section>
+<section class="section"><div class="head"><div><div class="eyebrow">02 / TRAVERSAL PIPELINE</div><h2 id="performtraversals-会按条件经过五个主要阶段">performTraversals 会按条件经过五个主要阶段</h2></div><div class="stamp">ViewRootImpl.java<br>L3924–4944</div></div><div class="stages"><article class="stage"><h3 id="1-准备窗口">1. 准备窗口</h3><p>检查停止、可见性、Surface、配置、Insets、窗口尺寸和 mLayoutRequested。</p></article><article class="stage"><h3 id="2-relayoutwindow">2. relayoutWindow</h3><p>必要时和 WindowManager 协商窗口 frame、Surface、Insets、可见性和同步信息。</p></article><article class="stage"><h3 id="3-measure">3. measure</h3><p>根 View 和 ViewGroup 根据 MeasureSpec 计算 measuredWidth / measuredHeight。</p></article><article class="stage"><h3 id="4-layout">4. layout</h3><p>ViewGroup 给子 View 设置边界；布局期间 requestLayout 可能触发第二次 pass。</p></article><article class="stage"><h3 id="5-predraw-draw">5. PreDraw / draw</h3><p>PreDraw 可取消本轮；通过后执行 draw、DisplayList 录制和 Surface 同步。</p></article></div></section>
+<section class="section"><div class="head"><div><div class="eyebrow">03 / SOURCE CHAIN</div><h2 id="从调度到-view-树工作">从调度到 View 树工作</h2></div><div class="stamp">ViewRootImpl.java<br>L2820–2933 · L11445–11449</div></div><div class="grid"><article class="panel"><div class="panel-title">调度入口</div><div class="panel-body"><div class="rail"><div class="rail-row"><span class="rail-no">1</span><div class="rail-name">requestLayout / invalidate<small>APP 或 View 内部</small></div><div class="rail-copy">布局请求设置 mLayoutRequested；绘制失效把 dirty 区域向 ViewRootImpl 传播。</div></div><div class="rail-row"><span class="rail-no">2</span><div class="rail-name">scheduleTraversals<small>合并请求</small></div><div class="rail-copy">mWillDrawSoon 防止同一窗口重复安排 traversal。</div></div><div class="rail-row"><span class="rail-no">3</span><div class="rail-name">CALLBACK_TRAVERSAL<small>Choreographer</small></div><div class="rail-copy">TraversalCallback.onVsync(frameTime) 调用 doTraversal。</div></div><div class="rail-row"><span class="rail-no">4</span><div class="rail-name">performTraversals<small>条件流程</small></div><div class="rail-copy">按窗口、布局、dirty、PreDraw 和 Surface 状态决定实际工作。</div></div><div class="rail-row"><span class="rail-no">5</span><div class="rail-name">performDraw<small>后续渲染</small></div><div class="rail-copy">把 View 树绘制结果交给硬件渲染或软件绘制路径。</div></div></div></div></article><article class="panel"><div class="panel-title">源码核心表达</div><div class="panel-body"><div class="code">CALLBACK_TRAVERSAL<br>→ TraversalCallback.onVsync(frameData)<br>→ doTraversal(frameTimeNanos)<br>→ performTraversals(frameTimeNanos)<br><br>layoutRequested = mLayoutRequested ...<br>measureHierarchy(...)<br>relayoutWindow(...)<br>performMeasure(...)<br>performLayout(...)<br>dispatchOnPreDraw()<br>performDraw(...)</div><p style="margin-top:12px;color:var(--muted);font-size:13px">具体分支会根据窗口可见性、Surface 是否有效、布局请求和 dirty 区域变化；不能把这条链理解成每帧固定完整执行。</p></div></article></div></section>
+<section class="section"><div class="head"><div><div class="eyebrow">04 / MEASURE · LAYOUT · DRAW</div><h2 id="三个核心阶段的职责不同">三个核心阶段的职责不同</h2></div><div class="stamp">ViewRootImpl.java<br>L5472–5612 · L5940–6266</div></div><article class="panel"><div class="tabs"><button class="tab active" data-mode="measure">Measure</button><button class="tab" data-mode="layout">Layout</button><button class="tab" data-mode="draw">PreDraw / Draw</button></div><div class="mode" id="modePanel"></div></article></section>
+<section class="section"><div class="head"><div><div class="eyebrow">05 / APP EFFECTS</div><h2 id="app-可以怎样触发或改变-traversal">APP 可以怎样触发或改变 Traversal</h2></div><div class="stamp">View.java / ViewRootImpl.java<br>请求会被合并，不等于立即执行</div></div><div class="cards"><article class="card"><h3 id="requestlayout-几何变化">requestLayout：几何变化</h3><p>设置 PFLAG_FORCE_LAYOUT 和 PFLAG_INVALIDATED，并沿父链传播。最终 ViewRootImpl 设置 mLayoutRequested，下一次 traversal 可能执行 measure/layout。</p></article><article class="card"><h3 id="invalidate-绘制变化">invalidate：绘制变化</h3><p>设置 DIRTY / INVALIDATED，并通过 invalidateChild 传播 dirty Rect。几何稳定时可以只走 draw，而不重新 measure/layout。</p></article><article class="card"><h3 id="布局期间再次请求">布局期间再次请求</h3><p>自定义 onMeasure/onLayout 或子 View 在 layout 中 requestLayout 时，ViewRootImpl 会记录请求者；必要时执行第二次 pass，第二次仍请求的推迟到下一帧。</p></article></div><div class="notice"><b>APP 操作选择：</b>只改颜色、文本绘制或 RenderNode 属性，通常更接近 invalidate/draw；改尺寸、LayoutParams、父子关系或约束，通常需要 requestLayout/measure/layout。</div></section>
+<section class="section"><div class="head"><div><div class="eyebrow">06 / WINDOW AND PREDRAW</div><h2 id="traversal-还负责窗口协商和绘制前最后一道门">Traversal 还负责窗口协商和绘制前最后一道门</h2></div><div class="stamp">ViewRootImpl.java<br>L4205–4318 · L4824–4903</div></div><div class="lanes"><article class="panel lane"><h3 id="relayoutwindow">relayoutWindow</h3><p>窗口尺寸、可见性、Insets、Surface 或 WindowManager 参数变化时，APP 通过 relayoutWindow 和系统协商最新窗口状态。relayout 不是 View 树的 layout，它是窗口边界/Surface 协商。</p></article><article class="panel lane"><h3 id="dispatchonpredraw">dispatchOnPreDraw</h3><p>ViewTreeObserver 的 PreDraw listener 在 draw 前执行。任何 listener 返回 false 都可以取消本轮绘制，并让后续 traversal 重新安排。</p></article><article class="panel lane"><h3 id="performdraw">performDraw</h3><p>PreDraw 通过后，ViewRootImpl 触发 OnDraw，判断 dirty、mIsAnimating、无障碍焦点和 Surface 状态，再进入 ThreadedRenderer 或软件绘制。</p></article></div></section>
+<section class="section"><div class="head"><div><div class="eyebrow">07 / SOURCE EVIDENCE</div><h2 id="关键源码摘录与边界">关键源码摘录与边界</h2></div><div class="stamp">当前 checkout<br>android17-release snapshot</div></div><div class="source-list"><details open><summary>CALLBACK_TRAVERSAL 的职责 <span class="source-meta">Choreographer.java:347–351, 1208–1211</span></summary><div class="panel-body"><code>CALLBACK_TRAVERSAL = 3<br>Callback type: Traversal callback. Handles layout and draw.<br>doCallbacks(CALLBACK_TRAVERSAL);<br>doCallbacks(CALLBACK_COMMIT);</code></div></details><details><summary>调度和 dirty 合并 <span class="source-meta">ViewRootImpl.java:2863–2933</span></summary><div class="panel-body"><code>mDirty.set(0, 0, mWidth, mHeight);<br>if (!mWillDrawSoon) scheduleTraversals();<br>localDirty.union(dirty.left, dirty.top, dirty.right, dirty.bottom);<br>if (!mWillDrawSoon &amp;&amp; (intersected || mIsAnimating)) scheduleTraversals();</code></div></details><details><summary>layout 中再次 requestLayout 的二次 pass <span class="source-meta">ViewRootImpl.java:5538–5612</span></summary><div class="panel-body"><code>host.layout(...);<br>if (numViewsRequestingLayout &gt; 0) {<br>  mHandlingLayoutInLayoutRequest = true;<br>  measureHierarchy(...);<br>  host.layout(...);<br>  requests during second pass → next frame<br>}</code><p style="margin-top:10px;color:var(--muted);font-size:13px">源码会避免 requestLayout 在布局期间造成无限循环。</p></div></details><details><summary>PreDraw 和 Draw <span class="source-meta">ViewRootImpl.java:4824–4903, 5940–6266</span></summary><div class="panel-body"><code>mWillDrawSoon = false;<br>cancelDueToPreDrawListener = dispatchOnPreDraw();<br>if (!cancelDueToPreDrawListener) performDraw(...);<br>mAttachInfo.mTreeObserver.dispatchOnDraw();<br>if (!dirty.isEmpty() || mIsAnimating) ...</code></div></details></div></section>
+<section class="section"><div class="head"><div><div class="eyebrow">08 / BOUNDARIES</div><h2 id="traversal-完成不等于-gpu-和屏幕完成">Traversal 完成不等于 GPU 和屏幕完成</h2></div></div><div class="boundary"><article><h3 id="traversal-完成">Traversal 完成</h3><p>View 树已经完成本轮可执行的窗口协商、测量、布局、PreDraw 和绘制提交准备。</p></article><article><h3 id="renderthread-gpu">RenderThread / GPU</h3><p>硬件渲染还要同步 RenderNode、取得 buffer、提交 Skia/GL/Vulkan 工作并等待 GPU 依赖。</p></article><article><h3 id="显示完成">显示完成</h3><p>后续还要经过 BufferQueue、BLAST、SurfaceFlinger、HWC 和 present fence；源码不能直接证明面板某一行何时发光。</p></article></div></section>
+
+</article>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="ftr">
+  <span></span><span class="dot">·</span>
+  <span>由 docs/wiki_site/build_models.py 从 docs/Model 转换，样式复用 wiki（src/app.css）</span>
+</footer>
+<script>
+(function(){
+  var root=document.documentElement, btn=document.getElementById('theme-toggle');
+  function apply(){
+    var light=root.dataset.theme==='light';
+    if(btn){btn.setAttribute('aria-pressed',String(light));
+      var lab=btn.querySelector('.tt-label'); if(lab) lab.textContent=light?'暗色':'亮色';}
+  }
+  function toggle(){
+    root.dataset.theme=root.dataset.theme==='light'?'dark':'light';
+    try{localStorage.setItem('st-theme',root.dataset.theme);}catch(e){}
+    apply();
+  }
+  if(btn) btn.addEventListener('click',toggle);
+  document.addEventListener('keydown',function(e){
+    if(e.key!=='t'&&e.key!=='T') return;
+    if(e.metaKey||e.ctrlKey||e.altKey) return;
+    var tag=((e.target&&e.target.tagName)||'').toLowerCase();
+    if(tag==='input'||tag==='textarea'||tag==='select') return;
+    e.preventDefault(); toggle();
+  });
+  apply();
+})();
+</script>
+<script>
+(function(){
+  var links=[].slice.call(document.querySelectorAll('#toc a'));
+  var heads=links.map(function(a){var id=a.getAttribute('href').slice(1);return document.getElementById(id);}).filter(Boolean);
+  if(!('IntersectionObserver' in window)||!heads.length) return;
+  // 正文在 .view 这个内部滚动区里，不是窗口滚动：观察器要挂到滚动容器上
+  var scroller=document.querySelector('.view.is-on')||null;
+  var io=new IntersectionObserver(function(es){
+    es.forEach(function(e){ if(e.isIntersecting){
+      links.forEach(function(a){a.classList.toggle('active',a.getAttribute('href')==='#'+e.target.id);});
+    }});
+  },{root:scroller, rootMargin:'-6% 0px -78% 0px'});
+  heads.forEach(function(h){io.observe(h);});
+  // 点击目录：立即高亮该项（平滑滚到对应章节，滚动容器是 .view）
+  links.forEach(function(a){
+    a.addEventListener('click',function(e){
+      var id=a.getAttribute('href').slice(1); var el=document.getElementById(id);
+      if(!el) return;
+      e.preventDefault();
+      links.forEach(function(x){x.classList.toggle('active',x===a);});
+      (scroller||window).scrollTo({top: el.offsetTop - 12, behavior:'smooth'});
+      history.replaceState(null,'','#'+id);
+    });
+  });
+})();
+</script>
+
+</body>
+</html>

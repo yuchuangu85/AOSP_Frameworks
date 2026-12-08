@@ -1,0 +1,50 @@
+{
+ "title": "超时配置：默认 5000 ms，但以应用配置为准",
+ "tldr": "默认 5000 ms 要乘硬件倍率；应用配置优先，且改配置不延后已建立的 deadline。",
+ "why": "把「默认 5000」当成常量，会在厂商定制、仪器测试等场景解释不通。同时 deadline 是一次性快照，这决定了运行中改配置的边界。",
+ "concepts": [
+  {
+   "term": "UNMULTIPLIED_DEFAULT_DISPATCHING_TIMEOUT_MILLIS",
+   "text": "未乘硬件倍率的基础默认值。"
+  },
+  {
+   "term": "dispatchingTimeoutMillis",
+   "text": "应用（ActivityRecord）配置值，随句柄发布。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "constexpr std::chrono::milliseconds DEFAULT_INPUT_DISPATCHING_TIMEOUT",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:125",
+   "what": "原生兜底常量。"
+  },
+  {
+   "call": "int32_t UNMULTIPLIED_DEFAULT_DISPATCHING_TIMEOUT_MILLIS",
+   "ref": "native/libs/input/android/os/IInputConstants.aidl:23",
+   "what": "基础默认值来源。"
+  },
+  {
+   "call": "public InputApplicationHandle getInputApplicationHandle(boolean update) {",
+   "ref": "base/services/core/java/com/android/server/wm/ActivityRecord.java:2150",
+   "what": "配置值随句柄带出。"
+  }
+ ],
+ "state": [
+  {
+   "field": "timeoutEndTime",
+   "before": "已建立",
+   "after": "不随配置变化",
+   "note": "修改配置只影响后续新建的等待。"
+  }
+ ],
+ "threads": "WMS / 原生共享配置。",
+ "pitfalls": [
+  "把 5000 ms 当硬件无关常量。",
+  "以为改了配置能延后当场已经建立的 deadline。"
+ ],
+ "debug": [
+  "对比 ActivityRecord 配置与设备生成的常量值。"
+ ],
+ "next": "回到第 1 步，或用右上角「降级与坑」做一次完整复盘。",
+ "step": "s22"
+}

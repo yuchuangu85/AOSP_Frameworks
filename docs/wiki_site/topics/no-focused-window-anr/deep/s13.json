@@ -1,0 +1,46 @@
+{
+ "title": "onAnrLocked：快照成 command，先放锁再回调",
+ "tldr": "onAnrLocked（应用句柄重载）把应用、事件 id、原始 eventTime 与时长装进回调命令；命令执行时释放 dispatcher 锁再调 policy。",
+ "why": "「原生发现超时」与「policy 处理超时」之间隔了一次排队的命令。这就解释了两者在时间上可以错开，也解释了为什么 reset 之后命令仍会执行。",
+ "concepts": [
+  {
+   "term": "command",
+   "text": "排入队列的回调命令，执行时才真正调用 policy。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "void InputDispatcher::onAnrLocked(std::shared_ptr<InputApplicationHandle> application) {",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:6835",
+   "what": "构造上报内容。"
+  },
+  {
+   "call": "processNoFocusedWindowAnrLocked();",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1149",
+   "what": "到期后先做终检。"
+  },
+  {
+   "call": "resetNoFocusedWindowTimeoutLocked();",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1150",
+   "what": "随后复位，但不撤销已排入的命令。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mNoFocusedWindowAnrState",
+   "before": "到期",
+   "after": "调用方随后 reset",
+   "note": "命令已捕获，不受复位影响。"
+  }
+ ],
+ "threads": "输入派发线程 → 命令执行线程。",
+ "pitfalls": [
+  "以为上报与 policy 回调在同一时刻完成。",
+  "以为复位会让已排队的命令失效。"
+ ],
+ "debug": [
+  "对照 ALOGE「Dropping ... no focused window」与 WMS 侧日志的时间差。"
+ ],
+ "next": "JNI 怎么进 Java？见第 14 步。",
+ "step": "s13"
+}

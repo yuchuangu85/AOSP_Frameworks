@@ -98,7 +98,7 @@
   <div class="top">
     <div>
       <div class="kicker">AOSP · android17-release · 源码级解剖</div>
-      <h1>站点索引：9 条链路</h1>
+      <h1>站点索引：10 条链路</h1>
       <p class="sub">每个主题都是单文件、离线、可交互：精读 + 逐行注释 + 方法清单 + 文件结构 + 四类图，支持亮/暗色与深链。
         本页在构建时扫描 <code>dist/*.html</code>、<code>anr/*.html</code> 与 <code>docs/Model/*/index.html</code> 自动生成，新增主题后不需要手改。</p>
     </div>
@@ -109,7 +109,7 @@
     </button>
   </div>
 
-  <div class="totals"><div class="total"><b>9</b><span>主题</span></div><div class="total"><b>246</b><span>链路步骤</span></div><div class="total"><b>102</b><span>逐行函数</span></div><div class="total"><b>6824</b><span>行注释</span></div><div class="total"><b>246</b><span>精读文章</span></div><div class="total"><b>1533</b><span>方法清单</span></div></div>
+  <div class="totals"><div class="total"><b>10</b><span>主题</span></div><div class="total"><b>268</b><span>链路步骤</span></div><div class="total"><b>108</b><span>逐行函数</span></div><div class="total"><b>6987</b><span>行注释</span></div><div class="total"><b>268</b><span>精读文章</span></div><div class="total"><b>3006</b><span>方法清单</span></div></div>
 
   <h3 class="section">主题页</h3>
   <div class="cards">      <div class="card">
@@ -327,10 +327,34 @@
           <a href="binder-ipc.html#methods">方法清单</a>
           <a href="binder-ipc.html#risk">降级与坑</a>
         </div>
+      </div>
+      <div class="card">
+        <div class="card-top">
+          <a class="ttl" href="no-focused-window-anr.html"><h2>No Focus ANR：有焦点应用、没有焦点窗口</h2></a>
+          <span class="ver">android17-release</span>
+        </div>
+        <p>一次按键到达时，InputDispatcher 有「焦点应用」却没有「焦点窗口」：它把事件停在 mPendingEvent、以应用配置的 dispatchingTimeout 起算等待，到期后再核对应用 token 与窗口，仍不满足就经 JNI 上报 WMS AnrController，由 WMS 做归因后转给 AMS。含窗口迟到、及时恢复、NOT_FOCUSABLE、无事件、纯触摸、无应用、焦点切换七种分支</p>
+        <div class="meta">
+          <span class="pill hot">22 步</span>
+          <span class="pill hot">6 函数逐行</span>
+          <span class="pill">163 条行注释</span>
+          <span class="pill">214 行代码</span>
+          <span class="pill ok">22 篇精读</span>
+          <span class="pill">1473 方法清单</span>
+        </div>
+        <div class="views">
+          <span>视图：</span>
+          <a href="no-focused-window-anr.html#deep">精读</a>
+          <a href="no-focused-window-anr.html#code">代码逐行</a>
+          <a href="no-focused-window-anr.html#seq">时序</a>
+          <a href="no-focused-window-anr.html#files">文件结构</a>
+          <a href="no-focused-window-anr.html#methods">方法清单</a>
+          <a href="no-focused-window-anr.html#risk">降级与坑</a>
+        </div>
       </div></div>
 
   <h3 class="section">模型页（docs/Model）</h3>
-  <ul class="models"><li><a href="../../Model/app-renderthread-gpu-blast/index.html">app-renderthread-gpu-blast</a></li><li><a href="../../Model/app-vsync-animation/index.html">app-vsync-animation</a></li><li><a href="../../Model/app-vsync-commit/index.html">app-vsync-commit</a></li><li><a href="../../Model/app-vsync-input/index.html">app-vsync-input</a></li><li><a href="../../Model/app-vsync-insets-animation/index.html">app-vsync-insets-animation</a></li><li><a href="../../Model/app-vsync-traversal/index.html">app-vsync-traversal</a></li><li><a href="../../Model/input-dispatch-timeout-anr/index.html">input-dispatch-timeout-anr</a></li><li><a href="../../Model/no-focused-window-anr/index.html">no-focused-window-anr</a></li><li><a href="../../Model/refresh-to-renderthread/index.html">refresh-to-renderthread</a></li><li><a href="../../Model/remoteviews-widget-launcher/index.html">remoteviews-widget-launcher</a></li><li><a href="../../Model/renderthread-pipeline/index.html">renderthread-pipeline</a></li><li><a href="../../Model/surfaceflinger-pipeline/index.html">surfaceflinger-pipeline</a></li><li><a href="../../Model/surfaceflinger-selection-composition/index.html">surfaceflinger-selection-composition</a></li><li><a href="../../Model/view-frame-to-display/index.html">view-frame-to-display</a></li><li><a href="../../Model/vsync-pipeline/index.html">vsync-pipeline</a></li></ul>
+  <ul class="models"><li><a href="../models/AOSP_Frame_Rendering_Flow.html">Android 一帧的完整旅程：invalidate → VSYNC → Choreographer → measure/layout/draw → RenderThread → SurfaceFlinger → 显示 · 模型</a></li><li><a href="../models/app-renderthread-gpu-blast.html">APP 绘制完成后，如何交给 RenderThread / GPU / BLAST？ · 模型</a></li><li><a href="../models/app-vsync-animation.html">App VSYNC 后，ANIMATION 到底做了什么？ · 模型</a></li><li><a href="../models/app-vsync-commit.html">App VSYNC 后，COMMIT 到底做了什么？ · 模型</a></li><li><a href="../models/app-vsync-input.html">App VSYNC 收到后，INPUT 到底做了什么？ · 模型</a></li><li><a href="../models/app-vsync-insets-animation.html">App VSYNC 后，INSETS_ANIMATION 到底做了什么？ · 模型</a></li><li><a href="../models/app-vsync-traversal.html">App VSYNC 后，TRAVERSAL 到底做了什么？ · 模型</a></li><li><a href="../models/input-dispatch-timeout-anr.html">Input Dispatch Timeout ANR · 模型</a></li><li><a href="../models/no-focused-window-anr.html">No Focus ANR · 模型</a></li><li><a href="../models/refresh-to-renderthread.html">一帧之前 · 模型</a></li><li><a href="../models/remoteviews-widget-launcher.html">RemoteViews → Widget → Launcher · 模型</a></li><li><a href="../models/renderthread-pipeline.html">RenderThread 解剖 · 模型</a></li><li><a href="../models/surfaceflinger-pipeline.html">SurfaceFlinger 解剖 · 模型</a></li><li><a href="../models/surfaceflinger-selection-composition.html">SurfaceFlinger / HWC：选择图层、合成与呈现 · 模型</a></li><li><a href="../models/view-frame-to-display.html">从 App VSync 到屏幕呈现 · 模型</a></li><li><a href="../models/vsync-pipeline.html">一帧的旅程 · 模型</a></li></ul>
 
   <h3 class="section">ANR 文档（anr/）</h3>
   <ul class="models"><li><a href="../anr/index.html">ANR 索引（9 篇）</a></li><li><a href="../anr/ANRAnalysis.html">Android ANR（Application Not Responding）流程分析</a></li><li><a href="../anr/ANR原理及渲染流程中的ANR风险点全面分析.html">Android ANR原理及渲染流程中的ANR风险点全面分析</a></li><li><a href="../anr/ANR日志分析完整实战指南.html">Android ANR日志分析完整实战指南</a></li><li><a href="../anr/ANR问题完整分析指南.html">Android ANR问题完整分析指南</a></li><li><a href="../anr/Broadcast-ANR放炸弹与拆炸弹机制源码深度解析.html">Broadcast ANR「放炸弹 / 拆炸弹」机制源码深度解析</a></li><li><a href="../anr/Input-ANR放炸弹与拆炸弹机制源码深度解析.html">Input ANR「放炸弹 / 拆炸弹」机制源码深度解析</a></li><li><a href="../anr/Input-ANR放炸弹拆炸弹机制详解.html">Input ANR 放炸弹 / 拆炸弹机制与完整 ANR 流程源码解析</a></li><li><a href="../anr/Provider-ANR放炸弹与拆炸弹机制源码深度解析.html">ContentProvider ANR「放炸弹 / 拆炸弹」机制源码深度解析</a></li><li><a href="../anr/Service-ANR放炸弹与拆炸弹机制源码深度解析.html">Service ANR「放炸弹 / 拆炸弹」机制源码深度解析</a></li></ul>

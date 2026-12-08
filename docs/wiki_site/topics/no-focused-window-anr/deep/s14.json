@@ -1,0 +1,46 @@
+{
+ "title": "JNI 进入 InputManagerService，构造 TimeoutRecord",
+ "tldr": "JNI 用 CallVoidMethod 回到 Java，InputManagerService 生成标准化 TimeoutRecord。",
+ "why": "这一跳常被误认为是在「调查应用」。实际上它只是把原生已经确认的事实（应用、事件、时长）打包送给 system_server，是纯内部回调，不涉及应用进程。",
+ "concepts": [
+  {
+   "term": "TimeoutRecord",
+   "text": "Java 侧超时记录，reason 为 Application does not have a focused window。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "void NativeInputManager::notifyNoFocusedWindowAnr(",
+   "ref": "base/services/core/jni/com_android_server_input_InputManagerService.cpp:1335",
+   "what": "JNI 回调入口。"
+  },
+  {
+   "call": "private void notifyNoFocusedWindowAnr(",
+   "ref": "base/services/core/java/com/android/server/input/InputManagerService.java:2654",
+   "what": "构造 TimeoutRecord。"
+  },
+  {
+   "call": "public void notifyNoFocusedWindowAnr(",
+   "ref": "base/services/core/java/com/android/server/wm/InputManagerCallback.java:105",
+   "what": "转给 WMS AnrController。"
+  }
+ ],
+ "state": [
+  {
+   "field": "TimeoutRecord",
+   "before": "无",
+   "after": "由原生数据生成",
+   "note": "includeAnrInfo 只影响记录内容。"
+  }
+ ],
+ "threads": "输入派发线程（JNI 调用）。",
+ "pitfalls": [
+  "以为这是 Binder 调用到应用。",
+  "以为 includeAnrInfo 决定是否上报。"
+ ],
+ "debug": [
+  "在 system_server 日志里找 notifyNoFocusedWindowAnr。"
+ ],
+ "next": "WMS 如何决定算谁的？见第 15 步。",
+ "step": "s14"
+}

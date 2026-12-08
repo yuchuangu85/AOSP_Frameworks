@@ -1,0 +1,51 @@
+{
+ "title": "一次按键到达，进入目标选择",
+ "tldr": "只有真正进入目标选择的事件才可能触发等待；policy 拦截与 pointer 分叉都不走这里。",
+ "why": "很多人把「应用启动慢」当成这条 ANR 的原因，但如果没有按键到达目标选择，等待状态根本不会建立。这一区分决定了排查时该看输入侧还是窗口侧。",
+ "concepts": [
+  {
+   "term": "目标选择",
+   "text": "决定事件发给哪个窗口的阶段，发生在真正投递之前。"
+  },
+  {
+   "term": "pointer 分叉",
+   "text": "触摸类事件按坐标命中，不用 focusedWindow。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "findFocusedWindowTargetLocked(currentTime, entry, nextWakeupTime)",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2030",
+   "what": "dispatchKeyLocked 内的目标识别调用。"
+  },
+  {
+   "call": "const bool isPointerEvent = isFromSource(entry->source, AINPUT_SOURCE_CLASS_POINTER);",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2194",
+   "what": "pointer 走命中测试。"
+  },
+  {
+   "call": "if (focusedWindowHandle == nullptr && focusedApplicationHandle != nullptr) {",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2469",
+   "what": "按键随后进入焦点等待分支。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mPendingEvent",
+   "before": "无",
+   "after": "尚未变化",
+   "note": "此时事件还没被挂起。"
+  }
+ ],
+ "threads": "输入派发线程。",
+ "pitfalls": [
+  "把普通触摸当成会触发本 ANR：pointer 走另一条路。",
+  "以为事件被 policy 吞掉后还会计时。"
+ ],
+ "debug": [
+  "确认事件 source 类别（KEY vs POINTER）。",
+  "确认 policy 阶段是否已拦截/丢弃。"
+ ],
+ "next": "进入目标选择后，代码看哪两个句柄？见第 6 步。",
+ "step": "s05"
+}

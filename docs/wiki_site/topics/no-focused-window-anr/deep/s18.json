@@ -1,0 +1,46 @@
+{
+ "title": "复位入口：焦点解析成功 / 应用变更 / 解冻 / 全清",
+ "tldr": "授予新焦点、应用变更、解冻都会复位；禁用派发走 resetAndDropEverythingLocked。",
+ "why": "把复位入口列全，才能在排查时判断「为什么这次没报 ANR」。很多人只盯着 deadline，却忽略了这些提前清掉等待的路径。",
+ "concepts": [
+  {
+   "term": "resetAndDropEverythingLocked",
+   "text": "同时清等待、连接 ANR 追踪与触摸状态。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "resetNoFocusedWindowTimeoutLocked();",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:7279",
+   "what": "onFocusChangedLocked 授予新焦点后。"
+  },
+  {
+   "call": "resetNoFocusedWindowTimeoutLocked();",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:5888",
+   "what": "应用句柄变化后。"
+  },
+  {
+   "call": "void InputDispatcher::resetAndDropEverythingLocked(const char* reason) {",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:6266",
+   "what": "禁用派发时的全清。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mAnrTracker / mTouchStates",
+   "before": "可能有值",
+   "after": "被清空",
+   "note": "仅 resetAndDropEverythingLocked 会一并清。"
+  }
+ ],
+ "threads": "输入派发线程。",
+ "pitfalls": [
+  "以为 pointer-down 裁剪会直接复位（它不调用 reset）。",
+  "把任意 mode 设置都当成复位。"
+ ],
+ "debug": [
+  "区分 reset 与 releasePendingEventLocked 的不同影响。"
+ ],
+ "next": "复位之后事件还在吗？见第 19 步。",
+ "step": "s18"
+}

@@ -250,12 +250,28 @@ def collect_topics():
     return items
 
 
+def _model_title(path):
+    try:
+        s = open(path, encoding='utf-8', errors='ignore').read(60000)
+        m = re.search(r'<title>(.*?)</title>', s, re.S)
+        return re.sub(r'\s+', ' ', m.group(1)).strip() if m else ''
+    except OSError:
+        return ''
+
+
 def collect_models():
+    """模型页已复制到 wiki（models/<slug>/index.html），索引直接链到 wiki 内的副本。
+
+    源头仍是 docs/Model/；models/ 由 build_models.py 生成，build.py / make_index 会自动同步。
+    """
     out = []
-    for p in sorted(glob.glob(os.path.join(REPO, 'docs', 'Model', '*', 'index.html'))):
-        name = os.path.basename(os.path.dirname(p))
+    # 只收外壳页 models/<slug>.html（正文在 models/_assets/，不进索引）
+    for p in sorted(glob.glob(os.path.join(HERE, 'models', '*.html'))):
+        name = os.path.splitext(os.path.basename(p))[0]
+        if name == 'index':
+            continue
         rel = os.path.relpath(p, DIST).replace(os.sep, '/')
-        out.append((name, rel))
+        out.append((name, rel, _model_title(p)))
     return out
 
 
@@ -282,8 +298,8 @@ def main():
                      ('__DEEP__', str(t['deep'])), ('__METHODS__', str(t['methods']))):
             c = c.replace(k, v)
         cards.append(c)
-    models_html = ''.join('<li><a href="%s">%s</a></li>' % (esc(rel), esc(name))
-                          for name, rel in models)
+    models_html = ''.join('<li><a href="%s">%s</a></li>' % (esc(rel), esc(title or name))
+                          for name, rel, title in models)
     anr_dir = os.path.join(HERE, 'anr')
     anr_items = []
     if os.path.isdir(anr_dir):

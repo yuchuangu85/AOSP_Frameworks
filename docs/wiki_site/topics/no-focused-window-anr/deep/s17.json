@@ -1,0 +1,46 @@
+{
+ "title": "复位入口：真正找到焦点窗口",
+ "tldr": "目标选择一旦拿到非空焦点窗口，就在注入校验、暂停检查、前序事件检查之前 resetNoFocusedWindowTimeoutLocked()。",
+ "why": "这是最常见的「自愈」路径：窗口晚到但仍在 deadline 内，下一次派发循环就会清掉等待。它的位置很靠前，说明复位比后续各项检查优先级更高。",
+ "concepts": [
+  {
+   "term": "复位点",
+   "text": "调用 resetNoFocusedWindowTimeoutLocked 的具体位置。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "resetNoFocusedWindowTimeoutLocked();",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2498",
+   "what": "找到窗口即复位。"
+  },
+  {
+   "call": "void InputDispatcher::resetNoFocusedWindowTimeoutLocked() {",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2374",
+   "what": "唯一实现。"
+  },
+  {
+   "call": "// Verify targeted injection.",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2500",
+   "what": "复位发生在注入校验之前。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mNoFocusedWindowAnrState",
+   "before": "存在",
+   "after": "清空",
+   "note": "下一次若再缺窗口会重新起算。"
+  }
+ ],
+ "threads": "输入派发线程。",
+ "pitfalls": [
+  "以为复位等于放弃事件。",
+  "以为复位发生在暂停/注入检查之后。"
+ ],
+ "debug": [
+  "看是否出现 Resetting ANR timeouts。"
+ ],
+ "next": "还有哪些情况会复位？见第 18 步。",
+ "step": "s17"
+}

@@ -1,0 +1,55 @@
+{
+ "title": "WMS 收到：AnrController 自查归因",
+ "tldr": "持全局锁过滤未知/已停止 Activity；若 WMS 自己有迟到焦点请求，可把责任转给目标窗口；否则走 ActivityRecord 路径。",
+ "why": "「原生报了个 ANR」并不等于「这个应用一定有问题」。WMS 会重新判断归属，这正是「报上来了但没弹对话框/没判到应用」的来源。",
+ "concepts": [
+  {
+   "term": "blamePendingFocusRequest",
+   "text": "迟到焦点请求成立时，把责任转给目标窗口。"
+  },
+  {
+   "term": "mUnresponsiveAppByDisplay",
+   "text": "按 display 记录不响应应用，用于后续恢复。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "public void notifyNoFocusedWindowAnr(",
+   "ref": "base/services/core/java/com/android/server/wm/InputManagerCallback.java:105",
+   "what": "转入 AnrController。"
+  },
+  {
+   "call": "void notifyAppUnresponsive(InputApplicationHandle applicationHandle,",
+   "ref": "base/services/core/java/com/android/server/wm/AnrController.java:74",
+   "what": "归因主流程。"
+  },
+  {
+   "call": "activity = ActivityRecord.forTokenLocked(applicationHandle.token);",
+   "ref": "base/services/core/java/com/android/server/wm/AnrController.java:88",
+   "what": "未知 token 直接返回。"
+  },
+  {
+   "call": "} else if (activity.mAppStopped) {",
+   "ref": "base/services/core/java/com/android/server/wm/AnrController.java:93",
+   "what": "已停止应用同样丢弃。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mUnresponsiveAppByDisplay",
+   "before": "无记录",
+   "after": "记录该 display 的 ActivityRecord",
+   "note": "仅在不转责时写入。"
+  }
+ ],
+ "threads": "WMS 主线程。",
+ "pitfalls": [
+  "以为一定会弹 ANR 对话框。",
+  "给这里强加 RESUMED 状态前提（判据是 mAppStopped）。"
+ ],
+ "debug": [
+  "看日志是 Dropping notifyNoFocusedWindowAnr request 还是 ANR in <activity>。"
+ ],
+ "next": "不转责时怎么交给 AMS？见第 16 步。",
+ "step": "s15"
+}

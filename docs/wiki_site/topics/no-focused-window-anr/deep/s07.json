@@ -1,0 +1,56 @@
+{
+ "title": "deadline = 采样时刻 + 应用 dispatchingTimeout",
+ "tldr": "deadline = 本轮采样 currentTime + 应用 dispatchingTimeout，eventTime 只作诊断。",
+ "why": "这是最容易背错的一处：deadline 既不是事件时间戳，也不是应用启动或首帧时刻，而是「第一次发现没有焦点窗口」的那次派发循环的采样时刻。写死了这一点，才能解释为什么同样的按键在不同时机触发的 ANR 时刻不同。",
+ "concepts": [
+  {
+   "term": "currentTime",
+   "text": "dispatchOnceInnerLocked 内 now() 的采样值。"
+  },
+  {
+   "term": "getDispatchingTimeout",
+   "text": "应用配置的输入超时；native 常量仅兜底。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "nsecs_t currentTime = now();",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1207",
+   "what": "本轮派发循环的采样时刻。"
+  },
+  {
+   "call": "std::chrono::nanoseconds timeout = focusedApplicationHandle->getDispatchingTimeout(",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2472",
+   "what": "取应用配置超时。"
+  },
+  {
+   "call": "const nsecs_t noFocusedWindowEndTime = currentTime + timeout.count();",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2474",
+   "what": "deadline 只有这一处来源。"
+  }
+ ],
+ "state": [
+  {
+   "field": "timeoutEndTime",
+   "before": "无",
+   "after": "currentTime + dispatchingTimeout",
+   "note": "之后不再更新，改配置不会延后。"
+  },
+  {
+   "field": "eventTime",
+   "before": "事件原始时间戳",
+   "after": "原样保存",
+   "note": "仅供上报与诊断。"
+  }
+ ],
+ "threads": "输入派发线程。",
+ "pitfalls": [
+  "用 entry.eventTime 算 deadline。",
+  "以为修改配置会就地延长已经建立的 deadline。"
+ ],
+ "debug": [
+  "对照 ALOGW 里的等待毫秒数与应用的 dispatchingTimeout 配置。"
+ ],
+ "next": "返回 PENDING 之后事件去哪了？见第 8 步。",
+ "step": "s07"
+}

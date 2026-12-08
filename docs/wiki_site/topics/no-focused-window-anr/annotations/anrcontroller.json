@@ -1,0 +1,280 @@
+{
+ "notes": [
+  {
+   "at": 1,
+   "kind": "note",
+   "text": "WMS 归因入口：决定这次上报算谁的、是否转给「迟到的焦点请求窗口」。",
+   "quote": "void notifyAppUnresponsive(InputApplicationHandle applicationHandle,"
+  },
+  {
+   "at": 3,
+   "kind": "branch",
+   "text": "进入 try 块（保证配对收尾）。",
+   "quote": "try {"
+  },
+  {
+   "at": 4,
+   "kind": "call",
+   "text": "总流程打点开始。",
+   "quote": "timeoutRecord.mLatencyTracker.notifyAppUnresponsiveStarted();"
+  },
+  {
+   "at": 5,
+   "kind": "call",
+   "text": "延迟打点：预转储触发慢锁检测。",
+   "quote": "timeoutRecord.mLatencyTracker.preDumpIfLockTooSlowStarted();"
+  },
+  {
+   "at": 6,
+   "kind": "call",
+   "text": "先把可能卡住的全局锁状态预转储。",
+   "quote": "preDumpIfLockTooSlow(timeoutRecord);"
+  },
+  {
+   "at": 8,
+   "kind": "data",
+   "text": "锁内赋值、锁外使用，所以先声明。",
+   "quote": "final ActivityRecord activity;"
+  },
+  {
+   "at": 9,
+   "kind": "call",
+   "text": "开始记录等待全局锁的耗时。",
+   "quote": "timeoutRecord.mLatencyTracker.waitingOnGlobalLockStarted();"
+  },
+  {
+   "at": 10,
+   "kind": "data",
+   "text": "默认不转责：只有「迟到焦点请求」成立才改走窗口路径。",
+   "quote": "boolean blamePendingFocusRequest = false;"
+  },
+  {
+   "at": 11,
+   "kind": "data",
+   "text": "WMS 当前焦点请求 token，稍后在锁内填写。",
+   "quote": "IBinder focusToken = null;"
+  },
+  {
+   "at": 12,
+   "kind": "data",
+   "text": "迟到的焦点请求若存在，它的目标窗口会记在这里。",
+   "quote": "WindowState targetWindowState = null;"
+  },
+  {
+   "at": 13,
+   "kind": "note",
+   "text": "**持 WMS 全局锁**做状态检查，避免窗口/Activity 状态在判断中途变化。",
+   "quote": "synchronized (mService.mGlobalLock) {"
+  },
+  {
+   "at": 14,
+   "kind": "call",
+   "text": "拿到锁，结束等锁打点。",
+   "quote": "timeoutRecord.mLatencyTracker.waitingOnGlobalLockEnded();"
+  },
+  {
+   "at": 15,
+   "kind": "branch",
+   "text": "用应用 token 找回 ActivityRecord。",
+   "quote": "activity = ActivityRecord.forTokenLocked(applicationHandle.token);"
+  },
+  {
+   "at": 16,
+   "kind": "branch",
+   "text": "未知 token → 丢弃，不产生 ANR。",
+   "quote": "if (activity == null) {"
+  },
+  {
+   "at": 18,
+   "kind": "note",
+   "text": "未知 token → 丢弃，不产生 ANR。",
+   "quote": "+ \". Dropping notifyNoFocusedWindowAnr request\");"
+  },
+  {
+   "at": 19,
+   "kind": "note",
+   "text": "语句收尾/关联行。",
+   "quote": "return;"
+  },
+  {
+   "at": 20,
+   "kind": "branch",
+   "text": "**已停止 Activity 也丢弃**：所以「上报了」在主流程里是条件成立。",
+   "quote": "} else if (activity.mAppStopped) {"
+  },
+  {
+   "at": 22,
+   "kind": "note",
+   "text": "停止态同样只记日志返回。",
+   "quote": "+ \". Dropping notifyNoFocusedWindowAnr request\");"
+  },
+  {
+   "at": 23,
+   "kind": "note",
+   "text": "语句收尾/关联行。",
+   "quote": "return;"
+  },
+  {
+   "at": 24,
+   "kind": "note",
+   "text": "结构行：分支/作用域收尾（与相邻逻辑一致）。",
+   "quote": "}"
+  },
+  {
+   "at": 26,
+   "kind": "note",
+   "text": "取 WMS 侧挂起的焦点请求——可能正向另一个窗口要焦点。",
+   "quote": "// App is unresponsive, but we are actively trying to give focus to a window."
+  },
+  {
+   "at": 28,
+   "kind": "data",
+   "text": "按 Activity 所在 display 取内容。",
+   "quote": "DisplayContent display = mService.mRoot.getDisplayContent(activity.getDisplayId());"
+  },
+  {
+   "at": 29,
+   "kind": "branch",
+   "text": "display 已销毁时就没有可转责的焦点请求。",
+   "quote": "if (display != null) {"
+  },
+  {
+   "at": 30,
+   "kind": "data",
+   "text": "WMS 记录的当前焦点请求 token。",
+   "quote": "focusToken = display.getInputMonitor().mInputFocus;"
+  },
+  {
+   "at": 32,
+   "kind": "data",
+   "text": "把 token 解析成输入目标窗口；解析不到就没有可转责对象。",
+   "quote": "InputTarget focusTarget = mService.getInputTargetFromToken(focusToken);"
+  },
+  {
+   "at": 34,
+   "kind": "branch",
+   "text": "有 pending 焦点目标时，判断请求是否已等够目标 Activity 的超时。",
+   "quote": "if (focusTarget != null) {"
+  },
+  {
+   "at": 36,
+   "kind": "note",
+   "text": "说明性注释：then ignore the focus request.",
+   "quote": "// then ignore the focus request."
+  },
+  {
+   "at": 37,
+   "kind": "data",
+   "text": "拿到目标窗口状态，准备读取它所属 Activity 的超时配置。",
+   "quote": "targetWindowState = focusTarget.getWindowState();"
+  },
+  {
+   "at": 38,
+   "kind": "state",
+   "text": "判断依据是 WMS 请求时刻与目标超时，**不是** InputDispatcher 快照的 timeout。",
+   "quote": "blamePendingFocusRequest = SystemClock.uptimeMillis()"
+  },
+  {
+   "at": 40,
+   "kind": "call",
+   "text": "目标 Activity 配置的 dispatchingTimeout。",
+   "quote": ">= getInputDispatchingTimeoutMillisLocked("
+  },
+  {
+   "at": 42,
+   "kind": "note",
+   "text": "结构行：分支/作用域收尾（与相邻逻辑一致）。",
+   "quote": "}"
+  },
+  {
+   "at": 44,
+   "kind": "branch",
+   "text": "非转责分支：记录该 display 上不响应的应用，供后续恢复。",
+   "quote": "if (!blamePendingFocusRequest) {"
+  },
+  {
+   "at": 46,
+   "kind": "note",
+   "text": "日志带上报原因（Application does not have a focused window）。",
+   "quote": "+ timeoutRecord.mReason);"
+  },
+  {
+   "at": 47,
+   "kind": "state",
+   "text": "按 display 记录，onFocusChanged 时再取回。",
+   "quote": "mUnresponsiveAppByDisplay.put(activity.getDisplayId(), activity);"
+  },
+  {
+   "at": 49,
+   "kind": "note",
+   "text": "结构行：分支/作用域收尾（与相邻逻辑一致）。",
+   "quote": "}"
+  },
+  {
+   "at": 51,
+   "kind": "call",
+   "text": "转责成功走窗口路径；失败则回落到 ActivityRecord 路径。",
+   "quote": "if (blamePendingFocusRequest && notifyWindowUnresponsive(focusToken, timeoutRecord)) {"
+  },
+  {
+   "at": 53,
+   "kind": "note",
+   "text": "语句收尾/关联行。",
+   "quote": "+ \" using pending focus request. Focused activity: \""
+  },
+  {
+   "at": 54,
+   "kind": "note",
+   "text": "语句收尾/关联行。",
+   "quote": "+ activity.getName());"
+  },
+  {
+   "at": 55,
+   "kind": "branch",
+   "text": "转责失败或不需要转责 → 走 ActivityRecord 路径。",
+   "quote": "} else {"
+  },
+  {
+   "at": 56,
+   "kind": "call",
+   "text": "普通无焦点路径的落点：INVALID_PID 允许归因到该 ActivityRecord 自带进程。",
+   "quote": "activity.inputDispatchingTimedOut(timeoutRecord, INVALID_PID);"
+  },
+  {
+   "at": 59,
+   "kind": "branch",
+   "text": "只有真正归到应用时才转储 ANR 状态。",
+   "quote": "if (!blamePendingFocusRequest) {"
+  },
+  {
+   "at": 60,
+   "kind": "call",
+   "text": "只有真正归到应用时才转储 ANR 状态。",
+   "quote": "dumpAnrStateAsync(activity, null /* windowState */, timeoutRecord.mReason);"
+  },
+  {
+   "at": 63,
+   "kind": "note",
+   "text": "无论走哪条分支都结束延迟打点，保证打点成对。",
+   "quote": "} finally {"
+  },
+  {
+   "at": 64,
+   "kind": "call",
+   "text": "结束打点。",
+   "quote": "timeoutRecord.mLatencyTracker.notifyAppUnresponsiveEnded();"
+  },
+  {
+   "at": 65,
+   "kind": "note",
+   "text": "结构行：分支/作用域收尾（与相邻逻辑一致）。",
+   "quote": "}"
+  },
+  {
+   "at": 66,
+   "kind": "note",
+   "text": "结构行：分支/作用域收尾（与相邻逻辑一致）。",
+   "quote": "}"
+  }
+ ]
+}

@@ -1,0 +1,70 @@
+{
+ "notes": [
+  {
+   "at": 1,
+   "kind": "note",
+   "text": "焦点恢复入口：新焦点窗口出现时，检查是否属于先前记录的不响应应用。",
+   "quote": "void onFocusChanged(WindowState newFocus) {"
+  },
+  {
+   "at": 2,
+   "kind": "data",
+   "text": "锁内取值、锁外使用。",
+   "quote": "ActivityRecord unresponsiveApp;"
+  },
+  {
+   "at": 3,
+   "kind": "note",
+   "text": "持 WMS 全局锁查询记录，避免与上报路径并发修改。",
+   "quote": "synchronized (mService.mGlobalLock) {"
+  },
+  {
+   "at": 4,
+   "kind": "branch",
+   "text": "按新焦点所在 display 取回之前记录的应用；没有记录就直接返回。",
+   "quote": "unresponsiveApp = mUnresponsiveAppByDisplay.get(newFocus.getDisplayId());"
+  },
+  {
+   "at": 5,
+   "kind": "branch",
+   "text": "**要求新焦点窗口属于那个应用**（mActivityRecord 相等），否则不恢复。",
+   "quote": "if (unresponsiveApp == null || unresponsiveApp != newFocus.mActivityRecord) {"
+  },
+  {
+   "at": 6,
+   "kind": "note",
+   "text": "语句收尾/关联行。",
+   "quote": "return;"
+  },
+  {
+   "at": 7,
+   "kind": "note",
+   "text": "结构行：分支/作用域收尾（与相邻逻辑一致）。",
+   "quote": "}"
+  },
+  {
+   "at": 8,
+   "kind": "note",
+   "text": "结构行：分支/作用域收尾（与相邻逻辑一致）。",
+   "quote": "}"
+  },
+  {
+   "at": 9,
+   "kind": "call",
+   "text": "通知 AMS：该进程输入已恢复（会请求关掉它的 ANR 对话框）。",
+   "quote": "mService.mAmInternal.inputDispatchingResumed(unresponsiveApp.getPid());"
+  },
+  {
+   "at": 10,
+   "kind": "state",
+   "text": "恢复后移除记录，避免重复触发。",
+   "quote": "mUnresponsiveAppByDisplay.remove(newFocus.getDisplayId());"
+  },
+  {
+   "at": 11,
+   "kind": "note",
+   "text": "结构行：分支/作用域收尾（与相邻逻辑一致）。",
+   "quote": "}"
+  }
+ ]
+}

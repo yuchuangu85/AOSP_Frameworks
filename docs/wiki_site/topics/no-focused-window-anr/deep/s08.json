@@ -1,0 +1,50 @@
+{
+ "title": "返回 PENDING：事件留在 mPendingEvent",
+ "tldr": "PENDING 让事件留在 mPendingEvent，nextWakeupTime 合入 deadline，Looper 到点醒来。",
+ "why": "PENDING 的含义常被误读成「应用没响应」。其实这里事件连应用都还没发出去——它是「找不到投递目标」的等待，和「发出去了但没 ACK」是完全不同的两件事。",
+ "concepts": [
+  {
+   "term": "mPendingEvent",
+   "text": "因 PENDING 而保留的待分发事件。"
+  },
+  {
+   "term": "nextWakeupTime",
+   "text": "Looper 下次唤醒的时刻，取所有等待点的最小值。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "nextWakeupTime = std::min(nextWakeupTime, mNoFocusedWindowAnrState->timeoutEndTime);",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2484",
+   "what": "保证到点能醒来做检查。"
+  },
+  {
+   "call": "return injectionError(InputEventInjectionResult::PENDING);",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:2485",
+   "what": "事件未派发，保留待重试。"
+  },
+  {
+   "call": "releasePendingEventLocked()",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1355",
+   "what": "只有 done 为真才真正释放事件。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mPendingEvent",
+   "before": "null",
+   "after": "保存当前按键",
+   "note": "复位不会自动丢弃它。"
+  }
+ ],
+ "threads": "输入派发线程 + Looper。",
+ "pitfalls": [
+  "把 PENDING 当成应用侧超时。",
+  "以为事件已被发送到应用，只是没回 ACK。"
+ ],
+ "debug": [
+  "观察 Looper 唤醒时机与 timeoutEndTime 是否一致。"
+ ],
+ "next": "等待期间再次查找会怎样？见第 9 步。",
+ "step": "s08"
+}

@@ -1,0 +1,2200 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Android 一帧的完整旅程：invalidate → VSYNC → Choreographer → measure/layout/draw → RenderThread → SurfaceFlinger → 显示 · 模型</title>
+<script>
+(function(){try{
+  var s=localStorage.getItem('st-theme');
+  var sys=window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';
+  var f=null;try{f=new URLSearchParams(location.search).get('theme');}catch(e){}
+  document.documentElement.dataset.theme=(f==='light'||f==='dark')?f:(s||sys);
+}catch(e){document.documentElement.dataset.theme='dark';}})();
+</script>
+<style>:root {
+  --bg: #23262b;
+  --bg-2: #2a2e34;
+  --panel: #2d3138;
+  --panel-2: #363b43;
+  --line: rgba(255, 255, 255, 0.16);
+  --line-2: rgba(255, 255, 255, 0.30);
+  --tx: #f5f8fc;
+  --tx-2: #c8d1dd;
+  --tx-3: #98a5b5;
+  --wms: #ffb454;
+  --shell: #33d6c0;
+  --app: #4c8dff;
+  --sf: #c792ea;
+  --code: #dbe4ee;
+  --mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --panel-solid: #2d3138;
+  --accent: #4c8dff;
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; }
+body {
+  background: var(--bg);
+  color: var(--tx);
+  font: 14px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+.bg-grid {
+  position: fixed; inset: 0; pointer-events: none; z-index: 0;
+  background-image: linear-gradient(rgba(255,255,255,0.022) 1px, transparent 1px),
+                    linear-gradient(90deg, rgba(255,255,255,0.022) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: radial-gradient(ellipse at 50% 0%, #000 20%, transparent 78%);
+}
+
+/* ---------------- header ----------------
+   压缩版，左侧文字固定两行：第一行标题，第二行 kicker（AOSP · 版本）+ 副标题；
+   右侧按钮与统计胶囊同在一行。两行都用「省略号」截断，绝不与右侧重叠、也不多占高度。
+   整页固定视口高度，所以 header 越矮，给图表/代码的区域越高。 */
+.hdr {
+  position: relative; z-index: 2;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 5px 20px 6px; min-height: 40px;
+  border-bottom: 1px solid var(--line);
+  backdrop-filter: blur(6px);
+}
+/* 左块：两行、每行都单行省略 —— 换行只由外层 flex 决定，内部不会把标题/说明挤到同一行 */
+.hdr-main { display: flex; flex-direction: column; justify-content: center; gap: 1px;
+  min-width: 0; flex: 1 1 auto; }
+.hdr-main > * { min-width: 0; }
+/* 第二行：kicker 定宽 + 副标题吃剩余 */
+.hdr-meta { display: flex; flex-wrap: nowrap; align-items: baseline; gap: 8px; min-width: 0; }
+/* kicker 先取自身内容宽度，放不下才截断到 40%；副标题用剩下的空间 */
+.hdr-meta .kicker { flex: 0 1 auto; min-width: 0; max-width: 40%; overflow: hidden; text-overflow: ellipsis; }
+/* 副标题在 flex 分配里有优先 shrink（9999），空间紧张时先省略副标题、保住 kicker */
+.hdr .sub { flex-shrink: 9999; }
+.hdr .sub { flex: 0 1 auto; min-width: 0; }
+.kicker { font: 10px/1.2 var(--mono); letter-spacing: 0.12em; text-transform: uppercase; color: var(--wms); white-space: nowrap; }
+.hdr h1 { margin: 0; font-size: 16px; line-height: 1.25; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sub { margin: 0; color: var(--tx-3); font-size: 11px; line-height: 1.25;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hdr-stats { display: flex; gap: 6px; flex-wrap: nowrap; justify-content: flex-end; }
+.stat {
+  min-width: 0; display: flex; align-items: baseline; gap: 5px;
+  padding: 2px 8px; border: 1px solid var(--line); border-radius: 7px;
+  background: linear-gradient(180deg, rgba(255,255,255,0.05), rgba(255,255,255,0.015));
+  white-space: nowrap;
+}
+.stat b { font: 600 12.5px/1.25 var(--mono); color: var(--tx); }
+.stat span { font-size: 10px; color: var(--tx-3); }
+
+/* ---------------- layout ----------------
+   整页固定为视口高度：header / footer 各占自身高度，中间 .app 吃掉剩余；
+   .rail 与 .stage 各自内部滚动，页面本身不滚。
+   各视图（.view）用纵向 flex 撑满 .stage 剩余高度，内部滚动区用 flex:1 + min-height:0。
+   下方遗留的 `calc(100vh - Npx)` 高度已被这些 flex 规则覆盖，只作旧浏览器的兜底。 */
+html, body { height: 100%; }
+body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden; }
+.app { position: relative; z-index: 1; display: grid; grid-template-columns: minmax(0, 296px) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr); flex: 1 1 auto; min-height: 0; min-width: 0; }
+/* 显式放列：rail 用 display:none 收起后不占格，stage 若靠自动放置会落到第 1 列（宽 0） */
+.rail { grid-column: 1; grid-row: 1; }
+.stage { grid-column: 2; grid-row: 1; }
+/* 收起目录：列宽归零（列用 minmax 定义，0 才真的为 0），按钮留在顶部 */
+.app.rail-off { grid-template-columns: 0 minmax(0, 1fr); }
+.app.rail-off .rail { display: none; }
+.rail {
+  border-right: 1px solid var(--line);
+  padding: 18px 10px 40px 14px;
+  overflow-y: auto; overscroll-behavior: contain;
+  min-height: 0; min-width: 0;
+}
+.rail::-webkit-scrollbar, .code-wrap::-webkit-scrollbar { width: 8px; height: 8px; }
+.rail::-webkit-scrollbar-thumb, .code-wrap::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 8px; }
+.phase { margin: 16px 0 6px; font: 10.5px/1.5 var(--mono); letter-spacing: 0.04em; color: var(--tx-3); }
+.phase span { letter-spacing: 0; opacity: .7; }
+.phase:first-child { margin-top: 2px; }
+.step {
+  position: relative; display: grid; grid-template-columns: 26px 1fr; gap: 9px;
+  padding: 8px 10px 8px 8px; margin: 2px 0; border-radius: 8px; cursor: pointer;
+  border: 1px solid transparent; transition: background 0.15s, border-color 0.15s;
+}
+.step:hover { background: rgba(255,255,255,0.035); }
+.step.is-on { background: rgba(255,255,255,0.055); border-color: var(--line-2); }
+.step .n { font: 600 11px/1.5 var(--mono); color: var(--tx-3); text-align: right; padding-top: 2px; }
+.step .t { font-size: 12.5px; line-height: 1.45; color: var(--tx-2); }
+.step.is-on .t { color: var(--tx); }
+.step .lane-dot { position: absolute; left: 0; top: 12px; width: 3px; height: 16px; border-radius: 2px; opacity: 0.85; }
+.step .p0tag { display: inline-block; margin-left: 6px; padding: 0 5px; font: 10px/16px var(--mono); border-radius: 4px;
+  color: var(--wms); border: 1px solid rgba(255,180,84,0.35); background: rgba(255,180,84,0.08); }
+
+/* ---------------- stage ---------------- */
+.stage { padding: 14px 34px 6px 26px; min-width: 0; min-height: 0;
+  display: flex; flex-direction: column; overflow: hidden; }
+.stage-top { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.tabs { flex: 1 1 auto; min-width: 0; display: flex; gap: 4px; border-bottom: 1px solid var(--line);
+  flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
+.tab { flex: none; white-space: nowrap; }
+.tab {
+  appearance: none; border: 0; background: transparent; color: var(--tx-3);
+  font: 500 13px/1 inherit; padding: 12px 14px; cursor: pointer; position: relative;
+}
+.tab:hover { color: var(--tx-2); }
+.tab.is-on { color: var(--tx); }
+.tab.is-on::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2px; background: var(--wms); border-radius: 2px; }
+/* 视图撑满 stage 剩余高度：内部滚动区靠 flex:1 + min-height:0 吃掉剩余空间 */
+.view { display: none; }
+/* 子项按 flex-basis 0 分配，避免内容固有高度把剩余高度挤成 0（窄屏时尤其明显） */
+.view.is-on { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; }
+.view.is-on > * { flex-shrink: 0; }
+.view > .panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; margin-bottom: 0; }
+.view > .panel > .panel-hd { flex: 0 0 auto; }
+.view > .panel > .diagram-wrap, .view > .panel > .zoom-wrap { flex: 1 0 0; min-height: 0; }
+/* 图容器接管「块」「面板」原有的外边距/内边距/圆角，让画布铺满面板剩余区域 */
+.view > .panel > .zoom-wrap { margin: 0 -16px; border-radius: 0 0 13px 13px; }
+/* 全景视图：阶段卡片固定在顶部，架构图占固定高度，下面的「P0 函数 / 一句话 / 学习路径」整体滚动 */
+#view-overview { overflow-y: auto; overscroll-behavior: contain; }
+#view-overview > .step-card { flex: none; }
+/* 架构图面板给固定高度（标题栏 + 画布），画布吃满面板剩余高度 */
+/* 架构图要「高度方向显示整体」：面板高度按窗口高度尽量给足（最高 88vh），
+   保证常见的 1320×560 / 1240×560 图在 100% 下能整幅看到高度方向；放不下时可滚动/拖拽 */
+#view-overview > .panel { flex: 0 0 auto; height: clamp(420px, 84vh, 900px); }
+#view-overview > .panel > #diagram-arch { flex: 1 1 auto; min-height: 0; }
+#view-overview > .grid-2 { flex: 0 0 auto; padding-bottom: 4px; margin-top: 16px; }
+/* 步骤卡现在是架构图下面的第一块：在网格里占满一整行，其余三块仍按两列排 */
+#view-overview .grid-2 > .step-card { grid-column: 1 / -1; margin-bottom: 0; }
+/* 卡片与下面两块之间再空一些，避免贴在一起（网格行距 16px 之外再加 12px） */
+#view-overview .grid-2 > .step-card + .panel { margin-top: 12px; }
+
+/* 平铺式视图（精读 / 代码逐行）本身滚动，卡片不会被 flex 压扁 */
+.view.is-on.view-scroll { display: block; flex: 1 1 auto; overflow: auto; overscroll-behavior: contain; }
+.view.is-on.view-scroll > .panel { display: block; flex: none; }
+@keyframes fade { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+
+.panel { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); margin-bottom: 16px; overflow: hidden; }
+.panel-hd { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 8px 14px 8px 18px; border-bottom: 1px solid var(--line); }
+/* 图缩放控件放在标题栏右侧，图本身占满整个剩余高度、不被遮挡 */
+.panel-tools { margin-left: auto; display: flex; align-items: center; align-self: center; flex: none; }
+.panel-tools:empty { display: none; }
+.panel-tools .zoom-ui { position: static; backdrop-filter: none; }
+.panel-hd h2 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: 0.01em; }
+.hint { font-size: 11.5px; color: var(--tx-3); }
+.grid-2 { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 16px; }
+.diagram-wrap { padding: 12px 16px 18px; overflow: auto; }
+
+/* 图缩放/拖拽容器：盖住原有 padding，控件浮在右上角 */
+.zoom-wrap { position: relative; overflow: hidden; padding: 0; touch-action: none; flex: 1 1 auto; min-height: 260px; height: 62vh; }
+/* 视图内的图容器按剩余高度撑开，不再用 vh 固定 */
+.view .zoom-wrap { height: auto; }
+.view { min-height: 0; }
+.zoom-wrap > svg {
+  display: block; position: absolute; left: 0; top: 0;
+  max-width: none; user-select: none;
+  /* 放大是改布局尺寸，文字与描边会重新栅格化，因此放大后依然锐利 */
+}
+.zoom-wrap.is-dragging { cursor: grabbing; }
+.zoom-wrap.grab { cursor: grab; }
+.zoom-ui {
+  position: absolute; top: 8px; right: 10px; display: flex; align-items: center; gap: 3px;
+  padding: 2px 3px; border-radius: 8px; z-index: 3;
+  border: 1px solid var(--line); background: var(--panel-solid, rgba(12,16,22,0.82));
+  backdrop-filter: blur(6px);
+}
+.zoom-ui button {
+  min-width: 22px; height: 20px; padding: 0 5px; cursor: pointer;
+  font: 11px/1 var(--mono); color: var(--tx-2);
+  background: transparent; border: 1px solid var(--line); border-radius: 5px;
+}
+.zoom-ui button:hover { color: var(--tx); border-color: var(--accent, #4c8dff); }
+.zoom-ui .zoom-val { min-width: 38px; text-align: center; font: 11px/1 var(--mono); color: var(--tx-3); }
+.zoom-hint { position: absolute; left: 12px; bottom: 8px; z-index: 3; font: 10.5px/1.4 var(--mono); color: var(--tx-3); opacity: 0.75; pointer-events: none; }
+.zoom-wrap.is-zoomed .zoom-hint { opacity: 0; }
+
+.diagram { width: 100%; height: auto; display: block; }
+
+/* svg text */
+.grp { fill: rgba(255,255,255,0.012); stroke-dasharray: 4 5; stroke-opacity: 0.45; }
+.grp-label { font: 11px/1 var(--mono); letter-spacing: 0.1em; opacity: 0.85; }
+.box rect { fill: rgba(255,255,255,0.04); stroke: rgba(255,255,255,0.14); }
+.bx { fill: var(--tx); font-size: 12.5px; font-weight: 600; }
+.bs { fill: var(--tx-3); font-size: 10.5px; }
+.edge { fill: none; stroke-width: 1.4; opacity: 0.95; }
+.el { fill: var(--tx-2); font-size: 10px; }
+.halo { paint-order: stroke; stroke: #26292e; stroke-width: 4px; stroke-linejoin: round; }
+.band { fill: rgba(255,255,255,0.014); }
+.lane-hd { fill: rgba(255,255,255,0.035); }
+.lane-t { font: 600 12px/1 -apple-system, sans-serif; }
+.lane-vl { stroke-width: 1.5; stroke-dasharray: 4 5; opacity: 0.9; }
+.msg { cursor: pointer; }
+.msg line, .msg path { stroke-width: 1.4; }
+.msg:hover line, .msg:hover path { stroke-width: 2.2; }
+.ml { fill: var(--tx-2); font-size: 11px; }
+.msg.is-on .ml { fill: var(--tx); font-weight: 600; }
+.mn { fill: var(--tx-3); font: 10px/1 var(--mono); }
+.tier { fill: var(--tx-3); font: 11px/1 var(--mono); letter-spacing: 0.1em; }
+.cls rect { fill: rgba(255,255,255,0.035); }
+.cn { font-size: 13px; font-weight: 600; }
+.cs { fill: var(--tx-3); font-size: 10.5px; }
+.cm { fill: var(--tx-2); font: 11px/1.4 var(--mono); }
+.rel { fill: none; stroke: rgba(255,255,255,0.28); stroke-width: 1.2; }
+.rl { fill: var(--tx-3); font-size: 9.5px; }
+.fproc { fill: rgba(255,255,255,0.045); stroke: rgba(255,255,255,0.14); }
+.fterm { fill: rgba(255,180,84,0.10); stroke: rgba(255,180,84,0.45); }
+.fd { fill: rgba(51,214,192,0.07); stroke: rgba(51,214,192,0.45); }
+.fn { fill: var(--tx); font-size: 12px; }
+.fedge { fill: none; stroke: rgba(255,255,255,0.34); stroke-width: 1.4; }
+.fl { fill: var(--tx-3); font-size: 10.5px; }
+
+/* ---------------- step card ---------------- */
+.step-card { display: none; border: 1px solid var(--line-2); border-left: 3px solid var(--wms); border-radius: 12px; padding: 14px 18px; margin-bottom: 16px; background: linear-gradient(90deg, rgba(255,180,84,0.06), transparent 60%); }
+.step-card.is-on { display: block; }
+.step-card .sc-hd { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.step-card .sc-n { font: 600 11px/1 var(--mono); color: var(--wms); }
+.step-card h3 { margin: 0; font-size: 15px; }
+.step-card p { margin: 6px 0 10px; color: var(--tx-2); font-size: 13px; }
+.refs { display: flex; flex-wrap: wrap; gap: 8px; }
+.ref { font: 11px/1.6 var(--mono); color: var(--tx-2); border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; background: rgba(255,255,255,0.03); }
+.ref b { color: var(--shell); font-weight: 600; }
+
+/* ---------------- p0 list ---------------- */
+.p0-list { padding: 6px 0 10px; }
+.p0-item { display: grid; grid-template-columns: 1fr auto; gap: 10px; padding: 9px 18px; border-bottom: 1px dashed rgba(255,255,255,0.06); cursor: pointer; }
+.p0-item:last-child { border-bottom: 0; }
+.p0-item:hover { background: rgba(255,255,255,0.03); }
+.p0-item .nm { font: 12.5px/1.4 var(--mono); color: var(--tx); }
+.p0-item .wh { font-size: 11.5px; color: var(--tx-3); margin-top: 3px; }
+.cov { font: 11px/1 var(--mono); color: var(--shell); white-space: nowrap; padding-top: 4px; }
+.cov.low { color: #ff9f43; }
+
+/* ---------------- code ---------------- */
+.code-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; flex-wrap: wrap; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { font: 11.5px/1 var(--mono); padding: 7px 10px; border-radius: 7px; border: 1px solid var(--line); color: var(--tx-2); background: rgba(255,255,255,0.02); cursor: pointer; }
+.chip:hover { border-color: var(--line-2); color: var(--tx); }
+.chip.is-on { color: #26292e; background: var(--wms); border-color: var(--wms); font-weight: 600; }
+.code-tools { display: flex; align-items: center; gap: 10px; }
+.code-tools input[type="search"] { width: 210px; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--line); background: rgba(0,0,0,0.35); color: var(--tx); font: 12px/1 var(--mono); outline: none; }
+.code-tools input[type="search"]:focus { border-color: var(--shell); }
+.sw { font-size: 11.5px; color: var(--tx-3); display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.step-hint { display: none; margin-bottom: 10px; font-size: 12px; color: var(--tx-2); border-left: 2px solid var(--shell); padding-left: 10px; }
+.step-hint.is-on { display: block; }
+.code-bar, .step-hint { flex: none; }
+.code-wrap { border: 1px solid var(--line); border-radius: 12px; overflow: auto; max-height: calc(100vh - 260px); background: #191c21; }
+.code { min-width: 900px; font: 12px/1.85 var(--mono); }
+.crow { display: grid; grid-template-columns: 58px minmax(0, 1fr) 360px; align-items: start; border-bottom: 1px solid rgba(255,255,255,0.024); }
+.crow:hover { background: rgba(255,255,255,0.035); }
+.crow.has-note { background: rgba(255,255,255,0.017); }
+.crow.is-focus { background: rgba(255,180,84,0.09); }
+.crow .ln { color: #4b5869; text-align: right; padding: 0 10px 0 0; user-select: none; border-right: 1px solid rgba(255,255,255,0.05); }
+.crow .lc { padding: 0 14px; white-space: pre; overflow-x: auto; color: var(--code); }
+.crow .la { padding: 1px 12px 3px 12px; font: 11.5px/1.6 -apple-system, "PingFang SC", sans-serif; color: var(--tx-2); border-left: 1px solid rgba(255,255,255,0.05); }
+.crow .la .k { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+.crow.hidden { display: none; }
+.code-empty { padding: 40px; text-align: center; color: var(--tx-3); }
+
+/* ---------------- risk ---------------- */
+.risk-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.risk-table th, .risk-table td { text-align: left; padding: 11px 18px; border-bottom: 1px solid rgba(255,255,255,0.05); vertical-align: top; }
+.risk-table th { font: 11px/1 var(--mono); letter-spacing: 0.08em; color: var(--tx-3); text-transform: uppercase; }
+.risk-table td:first-child { color: var(--tx); width: 30%; }
+.risk-table td:nth-child(2) { color: var(--tx-2); }
+.risk-table code { color: var(--sf); font-size: 11.5px; }
+
+.facts { margin: 0; padding: 14px 18px 14px 36px; color: var(--tx-2); font-size: 12.5px; }
+.facts li { margin: 8px 0; }
+.facts b { color: var(--tx); }
+
+/* ---------------- footer ---------------- */
+.ftr { position: relative; z-index: 1; flex: none; border-top: 1px solid var(--line); padding: 4px 20px; color: var(--tx-3); font-size: 10.5px;
+  display: flex; gap: 7px; flex-wrap: nowrap; overflow: hidden; }
+.ftr > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ftr code { color: var(--tx-2); }
+.dot { opacity: 0.5; }
+
+@media (max-width: 1180px) {
+  /* 窄屏：rail 脱离文档流（覆盖式抽屉），App 只剩 stage 一行；开关挪到 stage 顶部 */
+  .app, .app:not(.rail-off) { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .rail, .stage { grid-column: 1; grid-row: 1; }
+  .app.rail-off .rail { display: none; }
+  /* 窄屏：目录改为覆盖式抽屉，默认收起，不挤占 stage 的高度 */
+  .rail { position: absolute; left: 0; right: 0; top: 0; z-index: 5; border-right: 0;
+    border-bottom: 1px solid var(--line); background: var(--bg-2);
+    max-height: 46vh; padding: 10px 10px 12px 12px; box-shadow: 0 14px 28px rgba(0,0,0,.35); }
+  .rail-toggle.rail-toggle-inline { display: inline-flex; }
+  #rail-toggle-inline { display: inline-flex; }
+  .hdr .rail-toggle { display: none; }
+  .hdr #theme-toggle { display: inline-flex; }
+  .grid-2 { grid-template-columns: 1fr; }
+  .crow { grid-template-columns: 46px minmax(0, 1fr) 240px; }
+  /* 窄屏：左块保持「标题 / kicker+说明」两行，右块按钮+胶囊一行 */
+  /* 窄屏：左块仍是「标题 / AOSP·版本 / 说明」三行且都不换行，右块按钮+胶囊一行 */
+  /* 窄屏：左块独占一整行（标题 / AOSP·版本 / 说明），右块按钮+胶囊另起一行 */
+  .hdr { flex-direction: column; align-items: stretch; gap: 4px; padding: 5px 12px 6px; min-height: 0; flex: 0 0 auto; }
+  .hdr-main { line-height: 1.15; }
+  .hdr-main { justify-content: flex-start; flex: 0 0 auto; }
+  .hdr-right { flex: 0 0 auto; justify-content: flex-end; }
+  .hdr-main { gap: 0; }
+  .hdr h1 { font-size: 14px; max-width: none; flex: 0 1 auto; }
+  /* 窄屏说明只留一行（与桌面一致），避免 header 变高；空间不够时省略 */
+  .hdr .sub { display: block; -webkit-line-clamp: unset; white-space: nowrap; max-width: none; line-height: 1.1; margin: 0; }
+  /* 说明写死为第二行（flex-basis 100% 会撑出多余的行盒高度，这里用百分百换行更稳） */
+  .hdr-meta { display: grid; grid-template-columns: minmax(0, 1fr); align-items: baseline; row-gap: 0; }
+  .hdr-meta .kicker { display: block; max-width: none; font-size: 9.5px; line-height: 1; letter-spacing: 0.06em; }
+  .hdr .sub { font-size: 10px; line-height: 1.2; }
+  .hdr-right { gap: 8px; flex-wrap: nowrap; }
+  .hdr .hdr-stats { overflow-x: auto; scrollbar-width: none; }
+  .hdr .hdr-stats::-webkit-scrollbar { display: none; }
+  .stage { padding: 10px 14px 6px; }
+}
+
+/* code tokens */
+.crow .lc .k { color: #ff9e64; }
+.crow .lc .s { color: #9ece6a; }
+.crow .lc .c1 { color: #5f6b7a; font-style: italic; }
+.crow .lc .n { color: #7dcfff; }
+.crow .lc .a { color: #bb9af7; }
+
+
+.msg.is-on .band { fill: rgba(255,180,84,0.06); }
+.line-hd { fill: none; }
+
+/* ---------------- inventory ---------------- */
+.inv-bar { display: flex; gap: 10px; align-items: center; padding: 12px 18px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.inv-bar select, .inv-bar input[type="search"] {
+  padding: 7px 10px; border-radius: 7px; border: 1px solid var(--line);
+  background: rgba(0,0,0,0.35); color: var(--tx); font: 12px/1 var(--mono); outline: none;
+}
+.inv-bar input[type="search"] { width: 220px; }
+.inv-bar select:focus, .inv-bar input:focus { border-color: var(--shell); }
+.inv-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; max-height: calc(100vh - 300px); }
+.inv-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.inv-table th { position: sticky; top: 0; background: #0a0e15; text-align: left; padding: 9px 14px;
+  font: 10.5px/1.4 var(--mono); letter-spacing: 0.06em; color: var(--tx-3); border-bottom: 1px solid var(--line); }
+.inv-table td { padding: 8px 14px; border-bottom: 1px solid rgba(255,255,255,0.04); vertical-align: top; }
+.inv-table tr.row:hover { background: rgba(255,255,255,0.035); cursor: pointer; }
+.inv-table .fn { font: 12px/1.5 var(--mono); color: var(--tx); }
+.inv-table .fl { color: var(--tx-3); font: 10.5px/1.5 var(--mono); }
+.inv-table .rg { font: 11px/1.5 var(--mono); color: var(--tx-2); white-space: nowrap; }
+.inv-table .act-hd { width: 82px; }
+.inv-table td.act { text-align: right; }
+.inv-table button.go-code, .inv-table button.go-card {
+  appearance: none; cursor: pointer; white-space: nowrap;
+  font: 11px/1 var(--mono); padding: 5px 9px; border-radius: 6px;
+  border: 1px solid rgba(255,180,84,0.45); background: rgba(255,180,84,0.10); color: var(--wms);
+}
+.inv-table button.go-code:hover { background: rgba(255,180,84,0.20); }
+.inv-table button.go-card {
+  border-color: var(--line-2); background: rgba(255,255,255,0.03); color: var(--tx-2);
+}
+.inv-table button.go-card:hover { color: var(--tx); border-color: var(--wms); }
+.badge { display: inline-block; padding: 1px 7px; border-radius: 5px; font: 10.5px/1.6 var(--mono); border: 1px solid; }
+.badge.covered { color: #26292e; background: var(--wms); border-color: var(--wms); font-weight: 600; }
+.badge.partial { color: var(--wms); border-color: rgba(255,180,84,0.4); background: rgba(255,180,84,0.08); }
+.badge.uncovered { color: var(--tx-3); border-color: var(--line); }
+.card-row td { background: rgba(255,255,255,0.02); }
+.card-box { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 10px 18px; font-size: 12px; color: var(--tx-2); }
+.card-box .k { color: var(--tx-3); font: 10px/1.4 var(--mono); letter-spacing: 0.08em; display: block; }
+.card-box .wide { grid-column: 1 / -1; }
+.card-box b { color: var(--tx); font-weight: 600; }
+@media (max-width: 1180px) { .card-box { grid-template-columns: 1fr 1fr; } }
+
+/* 时序图：面板撑满 stage 剩余高度，图在容器内缩放/平移，不再另设 max-height */
+#diagram-seq.zoom-wrap { max-height: none; overflow: hidden; }
+
+/* ---------------- deep read ---------------- */
+.scenario { display: flex; gap: 0; align-items: stretch; overflow-x: auto; border: 1px solid var(--line);
+  border-radius: 12px; margin-bottom: 14px; background: linear-gradient(90deg, rgba(255,180,84,0.05), transparent 55%); }
+.scenario .ev { min-width: 150px; padding: 10px 14px; border-right: 1px dashed rgba(255,255,255,0.06); }
+.scenario .ev:last-child { border-right: 0; }
+.scenario .t { font: 11px/1.4 var(--mono); color: var(--wms); }
+.scenario .l { font-size: 12px; color: var(--tx); margin-top: 3px; }
+.scenario .d { font-size: 10.5px; color: var(--tx-3); margin-top: 2px; line-height: 1.45; }
+
+.deep-bar { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.navbtn { appearance: none; border: 1px solid var(--line); background: rgba(255,255,255,0.03); color: var(--tx-2);
+  border-radius: 7px; padding: 7px 12px; font: 12px/1 var(--mono); cursor: pointer; }
+.navbtn:hover { border-color: var(--line-2); color: var(--tx); }
+.deep-progress { font: 11.5px/1 var(--mono); color: var(--tx-3); flex: 1; text-align: center; }
+
+.deep-wrap { display: grid; grid-template-columns: minmax(0,1fr) 300px; gap: 18px; align-items: start; }
+.scenario, .deep-bar { flex: none; }
+.deep-body { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); padding: 26px 30px 34px; }
+.deep-body .kicker { font: 11px/1.4 var(--mono); letter-spacing: 0.1em; color: var(--wms); }
+.deep-body h1 { margin: 8px 0 6px; font-size: 25px; letter-spacing: -0.01em; }
+.deep-body .tldr { margin: 0 0 22px; font-size: 15px; line-height: 1.75; color: var(--tx); border-left: 2px solid var(--wms); padding-left: 14px; }
+.deep-body h2 { margin: 26px 0 10px; font-size: 13px; letter-spacing: 0.06em; color: var(--tx-3); font-weight: 600;
+  text-transform: uppercase; font-family: var(--mono); }
+.deep-body p { margin: 8px 0; color: var(--tx-2); line-height: 1.85; }
+.deep-body .why { font-size: 14px; color: var(--tx); line-height: 1.85; }
+.deep-body ol.walk { margin: 6px 0 0; padding-left: 0; list-style: none; counter-reset: w; }
+.deep-body ol.walk li { position: relative; padding: 10px 0 12px 38px; border-bottom: 1px dashed rgba(255,255,255,0.06); counter-increment: w; }
+.deep-body ol.walk li::before { content: counter(w); position: absolute; left: 0; top: 10px; width: 22px; height: 22px;
+  border-radius: 50%; border: 1px solid var(--line-2); color: var(--wms); font: 11px/22px var(--mono); text-align: center; }
+.deep-body ol.walk .call { font: 12.5px/1.6 var(--mono); color: var(--tx); }
+.deep-body ol.walk .ref { display: inline-block; margin-left: 8px; font: 10.5px/1.6 var(--mono); color: var(--shell);
+  border: 1px solid rgba(51,214,192,0.25); background: rgba(51,214,192,0.06); border-radius: 5px; padding: 0 6px; }
+.deep-body ol.walk .what { margin-top: 4px; font-size: 13px; color: var(--tx-2); }
+.deep-body table.state { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 6px; }
+.deep-body table.state th, .deep-body table.state td { text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(255,255,255,0.05); vertical-align: top; }
+.deep-body table.state th { font: 10.5px/1.4 var(--mono); color: var(--tx-3); letter-spacing: 0.06em; }
+.deep-body table.state code { color: var(--tx); font: 11.5px/1.5 var(--mono); }
+.deep-body .threads { font-size: 13px; color: var(--tx-2); border-left: 2px solid var(--shell); padding-left: 12px; }
+.deep-body ul.plain { margin: 6px 0; padding-left: 18px; color: var(--tx-2); font-size: 13px; }
+.deep-body ul.plain li { margin: 6px 0; line-height: 1.7; }
+.deep-body .next { margin-top: 26px; padding: 12px 14px; border-radius: 10px; border: 1px solid rgba(255,180,84,0.25);
+  background: rgba(255,180,84,0.06); color: var(--tx); font-size: 13px; }
+.deep-body .concept { display: inline-block; margin: 4px 8px 0 0; padding: 4px 9px; border-radius: 6px;
+  border: 1px solid var(--line); background: rgba(255,255,255,0.03); font-size: 12px; color: var(--tx-2); }
+.deep-body .concept b { color: var(--tx); font-weight: 600; }
+.deep-body .missing { color: var(--tx-3); font-size: 13px; }
+.deep-body abbr.term { text-decoration: none; border-bottom: 1px dotted var(--shell); cursor: help; }
+.deep-side { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 14px; position: sticky; top: 10px;
+  max-height: calc(100vh - 260px); overflow: auto; }
+.deep-side .side-hd { font-size: 12px; color: var(--tx); margin-bottom: 8px; }
+.deep-side dl { margin: 0; }
+.deep-side dt { font: 11.5px/1.6 var(--mono); color: var(--shell); margin-top: 8px; }
+.deep-side dd { margin: 2px 0 0; font-size: 11.5px; color: var(--tx-3); line-height: 1.6; }
+.branch-tbl { margin-top: 8px; font-size: 12.5px; }
+.branch-tbl .row { display: grid; grid-template-columns: 1.1fr 1.2fr 1fr; gap: 10px; padding: 8px 0; border-bottom: 1px dashed rgba(255,255,255,0.06); }
+.branch-tbl .row.head { color: var(--tx-3); font: 10.5px/1.4 var(--mono); letter-spacing: 0.06em; }
+.branch-tbl .cond { color: var(--tx); font: 11.5px/1.6 var(--mono); }
+.branch-tbl .then { color: var(--tx-2); }
+.branch-tbl .eff { color: var(--tx-3); }
+@media (max-width: 1180px) { .deep-wrap { grid-template-columns: 1fr; } .deep-side { position: relative; } }
+
+/* learning path */
+.lp { padding: 8px 18px 14px; }
+.lp-row { display: grid; grid-template-columns: 80px 1fr 1.4fr; gap: 12px; padding: 9px 0; border-bottom: 1px dashed rgba(255,255,255,0.06); font-size: 12.5px; }
+.lp-row:last-child { border-bottom: 0; }
+.lp-t { font: 11px/1.6 var(--mono); color: var(--wms); }
+.lp-g { color: var(--tx); }
+.lp-r { color: var(--tx-3); }
+
+
+/* ============================ light theme ============================ */
+[data-theme="light"] {
+  --bg: #f3efe5;
+  --bg-2: #e9e2d4;
+  --panel: #fcf9f1;
+  --panel-2: #f4ede0;
+  --line: rgba(62, 50, 34, 0.15);
+  --line-2: rgba(62, 50, 34, 0.28);
+  --tx: #2b2620;
+  --tx-2: #564f42;
+  --tx-3: #7d7362;
+  --wms: #9a5900;
+  --shell: #0a7365;
+  --app: #24589f;
+  --sf: #61419c;
+  --code: #2f2a22;
+  --panel-solid: rgba(251, 247, 238, 0.92);
+  --accent: #24589f;
+}
+[data-theme="light"] body {
+  background: radial-gradient(1100px 520px at 16% -12%, rgba(176, 116, 30, 0.075), transparent 62%),
+              radial-gradient(900px 460px at 92% 0%, rgba(10, 115, 101, 0.05), transparent 58%),
+              var(--bg);
+}
+[data-theme="light"] .bg-grid {
+  background-image: linear-gradient(rgba(62, 50, 34, 0.055) 1px, transparent 1px),
+                    linear-gradient(90deg, rgba(62, 50, 34, 0.055) 1px, transparent 1px);
+}
+[data-theme="light"] .hdr { background: rgba(243, 239, 229, 0.78); }
+[data-theme="light"] .stat {
+  background: linear-gradient(180deg, #fdfaf3, #f1eada);
+  box-shadow: 0 1px 0 rgba(62, 50, 34, 0.06);
+}
+[data-theme="light"] .step:hover { background: rgba(62, 50, 34, 0.05); }
+[data-theme="light"] .step.is-on { background: #fdfaf3; border-color: var(--line-2); box-shadow: 0 1px 3px rgba(62, 50, 34, 0.10); }
+[data-theme="light"] .step .n { color: var(--tx-3); }
+[data-theme="light"] .step .t { color: var(--tx-2); }
+[data-theme="light"] .chip { background: #fdfaf3; }
+[data-theme="light"] .chip.is-on { color: #ffffff; background: var(--wms); border-color: var(--wms); }
+[data-theme="light"] .navbtn { background: #fdfaf3; }
+[data-theme="light"] .code-tools input[type="search"],
+[data-theme="light"] .inv-bar select,
+[data-theme="light"] .inv-bar input[type="search"] { background: #fdfaf3; }
+[data-theme="light"] .code-wrap { background: #faf6eb; }
+[data-theme="light"] .crow:hover { background: rgba(62, 50, 34, 0.05); }
+[data-theme="light"] .crow.has-note { background: rgba(62, 50, 34, 0.026); }
+[data-theme="light"] .crow.is-focus { background: rgba(196, 124, 22, 0.10); }
+[data-theme="light"] .crow .ln { color: #a9a08c; border-right-color: var(--line); }
+[data-theme="light"] .crow .la { border-left-color: var(--line); color: var(--tx-2); }
+[data-theme="light"] .crow .lc .k { color: #9a3f00; }
+[data-theme="light"] .crow .lc .s { color: #2c6f2c; }
+[data-theme="light"] .crow .lc .c1 { color: #948b78; }
+[data-theme="light"] .crow .lc .n { color: #0a6c9e; }
+[data-theme="light"] .crow .lc .a { color: #7133a8; }
+[data-theme="light"] .inv-table th { background: #efe8d8; }
+[data-theme="light"] .inv-table tr.row:hover { background: rgba(62, 50, 34, 0.045); }
+[data-theme="light"] .card-row td { background: #f9f4e8; }
+[data-theme="light"] .badge.covered { color: #ffffff; background: var(--wms); border-color: var(--wms); }
+[data-theme="light"] .inv-table button.go-code { background: rgba(154,89,0,0.10); border-color: rgba(154,89,0,0.42); color: var(--wms); }
+[data-theme="light"] .inv-table button.go-code:hover { background: rgba(154,89,0,0.18); }
+[data-theme="light"] .inv-table button.go-card { background: rgba(14,24,38,0.04); border-color: var(--line-2); }
+[data-theme="light"] .badge.partial { color: #8a5200; background: rgba(154, 89, 0, 0.10); }
+[data-theme="light"] .scenario { background: linear-gradient(90deg, rgba(176, 116, 30, 0.06), transparent 55%); }
+[data-theme="light"] .scenario .ev { border-right-color: var(--line); }
+[data-theme="light"] .deep-body .concept { background: #f7f1e4; }
+[data-theme="light"] .ref { background: #f7f1e4; }
+[data-theme="light"] .deep-body .next { background: rgba(196, 124, 22, 0.08); }
+[data-theme="light"] .theme-toggle { background: #fdfaf3; }
+[data-theme="light"] .theme-toggle .ico-moon { display: none; }
+[data-theme="light"] .theme-toggle .ico-sun { display: block; }
+
+/* SVG 在亮色下的适配 */
+[data-theme="light"] .halo { stroke: #f3efe5; }
+[data-theme="light"] .band { fill: rgba(14, 24, 38, 0.022); }
+[data-theme="light"] .msg.is-on .band { fill: rgba(196, 124, 22, 0.09); }
+[data-theme="light"] .grp { fill: rgba(253, 249, 241, 0.65); stroke-opacity: 0.7; }
+[data-theme="light"] .box rect { fill: #fdfaf3; stroke: rgba(62, 50, 34, 0.18); }
+[data-theme="light"] .bx { fill: var(--tx); }
+[data-theme="light"] .bs { fill: var(--tx-3); }
+[data-theme="light"] .lane-hd { fill: #fdfaf3; }
+[data-theme="light"] .lane-vl { opacity: 0.62; }
+[data-theme="light"] .cls rect { fill: #fdfaf3; }
+[data-theme="light"] .cm { fill: var(--tx-2); }
+[data-theme="light"] .rel { stroke: rgba(14, 24, 38, 0.22); }
+[data-theme="light"] .fproc { fill: #fdfaf3; stroke: rgba(62, 50, 34, 0.18); }
+[data-theme="light"] .fterm { fill: rgba(196, 124, 22, 0.10); }
+[data-theme="light"] .fd { fill: rgba(10, 115, 101, 0.07); }
+[data-theme="light"] .fedge { stroke: rgba(14, 24, 38, 0.30); }
+[data-theme="light"] .edge.edge-binder, [data-theme="light"] .msg.msg-binder line,
+[data-theme="light"] .msg.msg-binder path { stroke: #a86400; }
+[data-theme="light"] .edge.edge-oneway, [data-theme="light"] .msg.msg-oneway line,
+[data-theme="light"] .msg.msg-oneway path { stroke: #6f44a8; }
+[data-theme="light"] .edge.edge-callback, [data-theme="light"] .msg.msg-callback line,
+[data-theme="light"] .msg.msg-callback path { stroke: #0a7365; }
+[data-theme="light"] .edge.edge-call, [data-theme="light"] .msg.msg-call line,
+[data-theme="light"] .msg.msg-call path { stroke: #5f6b7a; }
+[data-theme="light"] .msg.msg-state line, [data-theme="light"] .msg.msg-state path { stroke: #8a5200; }
+[data-theme="light"] .ml { fill: var(--tx-2); }
+[data-theme="light"] .el { fill: var(--tx-2); }
+[data-theme="light"] .fn { fill: var(--tx); }
+
+/* 语义色在亮色下加深（只作用于文字，避免染到容器矩形） */
+[data-theme="light"] .grp-label.grp-wms, [data-theme="light"] .lane-t.lane-WMS,
+[data-theme="light"] .cn.side-WMS { fill: #8a5200; }
+[data-theme="light"] .grp-label.grp-app, [data-theme="light"] .lane-t.lane-APP,
+[data-theme="light"] .cn.side-APP { fill: #24589f; }
+[data-theme="light"] .grp-label.grp-shell, [data-theme="light"] .lane-t.lane-SHELL,
+[data-theme="light"] .cn.side-SHELL { fill: #0a7365; }
+[data-theme="light"] .grp-label.grp-sf, [data-theme="light"] .lane-t.lane-SF,
+[data-theme="light"] .cn.side-SF { fill: #61419c; }
+[data-theme="light"] .cn.side-AIDL { fill: #4c5766; }
+[data-theme="light"] .grp.grp-wms, [data-theme="light"] .lane-hd.lane-WMS { stroke: #9a5900; }
+[data-theme="light"] .grp.grp-app, [data-theme="light"] .lane-hd.lane-APP { stroke: #24589f; }
+[data-theme="light"] .grp.grp-shell, [data-theme="light"] .lane-hd.lane-SHELL { stroke: #0a7365; }
+[data-theme="light"] .grp.grp-sf, [data-theme="light"] .lane-hd.lane-SF { stroke: #61419c; }
+[data-theme="light"] .cls.side-WMS rect { stroke: #9a5900; }
+[data-theme="light"] .cls.side-SHELL rect { stroke: #0a7365; }
+[data-theme="light"] .cls.side-AIDL rect { stroke: #7b8798; }
+[data-theme="light"] .cls.side-APP rect { stroke: #24589f; }
+[data-theme="light"] .cls.side-SF rect { stroke: #61419c; }
+
+/* header 上的主题按钮 */
+.hdr-right { display: flex; align-items: center; gap: 10px; flex: none; }
+.theme-toggle {
+  white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px;
+  border-radius: 999px; border: 1px solid var(--line); color: var(--tx-2);
+  background: rgba(255, 255, 255, 0.04); cursor: pointer; font: 12px/1 inherit;
+  transition: border-color .15s, color .15s, background .15s;
+}
+.theme-toggle:hover { border-color: var(--line-2); color: var(--tx); }
+.theme-toggle svg { width: 12px; height: 12px; }
+.theme-toggle .ico-moon { display: block; }
+.theme-toggle .ico-sun { display: none; }
+.theme-toggle svg path, .theme-toggle svg circle, .theme-toggle svg rect { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+.theme-toggle .ico-moon path { fill: currentColor; stroke: none; }
+@media (max-width: 1180px) { .hdr-right { flex-wrap: wrap; justify-content: flex-end; } }
+
+/* 目录开关：宽屏放 header，窄屏放 stage 顶部（那时 rail 已经堆到页面上方） */
+.rail-toggle { flex: none; }
+.rail-toggle[aria-pressed="false"] { color: var(--tx-3); border-style: dashed; }
+.rail-toggle[aria-pressed="false"] .ico-panel { opacity: .55; }
+/* 与 .rail-toggle 同名的按钮共享样式，这里显式提高优先级，不受源码顺序影响 */
+.rail-toggle.rail-toggle-inline { display: none; padding: 6px 10px; font: 12px/1 inherit; align-self: center; }
+
+/* ---------------- file tree ---------------- */
+.files-bar { display: flex; gap: 10px; align-items: center; padding: 12px 18px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.files-bar input[type="search"] { width: 260px; padding: 7px 10px; border-radius: 7px; border: 1px solid var(--line);
+  background: rgba(0,0,0,0.35); color: var(--tx); font: 12px/1 var(--mono); outline: none; }
+[data-theme="light"] .files-bar input[type="search"] { background: #fdfaf3; }
+.files-wrap { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(320px, 1fr); gap: 0; flex: 1 1 auto; min-height: 0; }
+.tree { padding: 10px 8px 18px 14px; font: 12px/1.9 var(--mono); overflow: auto; min-height: 0; max-height: calc(100vh - 300px); }
+.tnode { white-space: nowrap; }
+.tnode .row { display: flex; align-items: center; gap: 8px; padding: 1px 6px; border-radius: 6px; cursor: pointer; }
+.tnode .row:hover { background: rgba(255,255,255,0.05); }
+[data-theme="light"] .tnode .row:hover { background: rgba(14,24,38,0.05); }
+.tnode .caret { width: 12px; color: var(--tx-3); flex: none; }
+.tnode .ico { width: 14px; height: 14px; flex: none; opacity: .85; }
+.tnode .nm { color: var(--tx); }
+.tnode.dir > .row .nm { color: var(--tx-2); }
+.tnode .meta { color: var(--tx-3); font-size: 10.5px; }
+.tnode .badge-mini { font: 10px/1.6 var(--mono); padding: 0 5px; border-radius: 4px; border: 1px solid var(--line); color: var(--tx-3); }
+.tnode .badge-mini.hit { color: var(--wms); border-color: rgba(255,180,84,0.35); }
+.tnode .badge-mini.p0 { color: var(--shell); border-color: rgba(51,214,192,0.35); }
+.tnode .children { margin-left: 16px; border-left: 1px dashed rgba(255,255,255,0.10); padding-left: 8px; }
+[data-theme="light"] .tnode .children { border-left-color: rgba(14,24,38,0.12); }
+.tnode.collapsed > .children { display: none; }
+.tnode.sel > .row { background: rgba(255,180,84,0.12); }
+[data-theme="light"] .tnode.sel > .row { background: rgba(196,124,22,0.12); }
+.tnode.hidden { display: none; }
+.file-detail { border-left: 1px solid var(--line); padding: 14px 18px; overflow: auto; min-height: 0; max-height: calc(100vh - 300px); font-size: 12.5px; }
+.file-detail h3 { margin: 0 0 4px; font-size: 13.5px; font-family: var(--mono); word-break: break-all; }
+.file-detail .fp { color: var(--tx-3); font: 10.5px/1.6 var(--mono); word-break: break-all; margin-bottom: 10px; }
+.file-detail dt { color: var(--tx-3); font: 10px/1.6 var(--mono); letter-spacing: .08em; margin-top: 12px; }
+.file-detail dd { margin: 2px 0 0; color: var(--tx-2); }
+.file-detail .chip-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.file-detail .stepchip { font: 11px/1.6 var(--mono); padding: 1px 8px; border-radius: 5px; border: 1px solid var(--line-2);
+  background: rgba(255,255,255,0.035); color: var(--tx-2); cursor: pointer; }
+[data-theme="light"] .file-detail .stepchip { background: #fdfaf3; }
+.file-detail .stepchip:hover { border-color: var(--wms); color: var(--wms); }
+.file-detail .meth { font: 11.5px/1.7 var(--mono); color: var(--tx-2); }
+.file-detail .meth b { color: var(--tx); font-weight: 500; }
+@media (max-width: 1180px) { .files-wrap { grid-template-columns: 1fr; } .file-detail { border-left: 0; border-top: 1px solid var(--line); } }
+
+/* ---------------- detailed diagrams ---------------- */
+.rowband { fill: rgba(255,255,255,0.035); }
+[data-theme="light"] .rowband { fill: rgba(14,24,38,0.028); }
+.rn { font: 600 12px/1 var(--mono); fill: var(--tx); letter-spacing: .04em; }
+.rnote { font-size: 10.5px; fill: var(--tx-3); }
+.colhd { fill: rgba(255,255,255,0.055); }
+[data-theme="light"] .colhd { fill: #fdfaf3; }
+.colt { font: 600 11.5px/1.2 -apple-system, sans-serif; }
+.colseam { stroke: rgba(255,255,255,0.12); stroke-dasharray: 3 7; }
+[data-theme="light"] .colseam { stroke: rgba(14,24,38,0.10); }
+.anode rect { fill: rgba(255,255,255,0.07); }
+[data-theme="light"] .anode rect { fill: #fdfaf3; }
+.anl { font-size: 11.5px; fill: var(--tx); font-family: var(--mono); }
+.ans { font-size: 10px; fill: var(--tx-3); }
+.ant { font: 9.5px/1 var(--mono); fill: var(--tx-3); text-anchor: end; }
+.anb { font: 9.5px/1 var(--mono); fill: var(--wms); }
+.aedge { fill: none; stroke-width: 1.4; opacity: 1; }
+.ael { font-size: 10px; fill: var(--tx-2); }
+.aed { font-size: 9.5px; fill: var(--tx-3); font-family: var(--mono); }
+.lg { font: 9.5px/1 var(--mono); fill: var(--tx-3); }
+.phasebar { fill: rgba(255,255,255,0.05); }
+[data-theme="light"] .phasebar { fill: rgba(62, 50, 34, 0.06); }
+.phasebar-t { font: 600 10.5px/1 var(--mono); fill: var(--tx-2); letter-spacing: .04em; }
+.md { font-size: 9.5px; fill: var(--tx-3); font-family: var(--mono); }
+.blockmark { fill: rgba(255,107,107,0.10); stroke: rgba(255,107,107,0.45); }
+.blockmark-t { font-size: 9.5px; fill: #ff8b8b; text-anchor: middle; }
+[data-theme="light"] .blockmark { fill: rgba(200,40,40,0.07); }
+[data-theme="light"] .blockmark-t { fill: #b03030; }
+.region { fill: rgba(255,255,255,0.012); stroke: rgba(255,255,255,0.10); stroke-dasharray: 5 6; }
+[data-theme="light"] .region { fill: rgba(253, 249, 241, 0.65); stroke: rgba(62, 50, 34, 0.18); }
+.region-t { font: 600 11.5px/1 var(--mono); fill: var(--tx-3); letter-spacing: .04em; }
+.fnote { font-size: 9.5px; fill: var(--tx-3); }
+
+/* ============================ 满屏高度（各视图分配剩余高度） ============================
+   规则：header / footer 固定；.stage 吃掉剩余高度；视图内部有「主滚动区」的，用 flex:1 + min-height:0；
+   整块滚动的视图加 .view-scroll（由 app.js 的 setTab 按视图自动打标）。 */
+.view > .panel > .panel-hd { flex: none; }
+
+/* 方法清单：表格区独占剩余高度，表头吸附 */
+#view-methods .inv-bar { flex: none; }
+
+/* 文件结构：树与详情两栏各自滚动 */
+#view-files .files-bar { flex: none; }
+#view-files .tree, #view-files .file-detail { max-height: none; }
+
+/* 代码逐行：代码区吃掉剩余高度 */
+#view-code .code-wrap { flex: 1 1 auto; min-height: 0; max-height: none; }
+
+/* 精读：进度条固定，正文与术语表随 .view-scroll 一起滚 */
+#view-deep .deep-side { top: 0; }
+
+/* 轻微滚动条样式（内部滚动区） */
+.stage ::-webkit-scrollbar { width: 8px; height: 8px; }
+.stage ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 8px; }
+[data-theme="light"] .stage ::-webkit-scrollbar-thumb { background: rgba(62,50,34,0.16); }
+
+
+/* ================= 模型页正文（套 wiki 变量） ================= */
+.model-toc { padding: 2px 0 24px; }
+.model-toc a { display: block; padding: 5px 10px 5px 12px; border-left: 2px solid transparent;
+  color: var(--tx-2); font-size: 12.5px; line-height: 1.55; text-decoration: none; overflow-wrap: anywhere; }
+.model-toc a:hover { color: var(--tx); background: rgba(255,255,255,.04); }
+[data-theme="light"] .model-toc a:hover { background: rgba(62,50,34,.05); }
+.model-toc a.lv3 { padding-left: 24px; font-size: 12px; color: var(--tx-3); }
+.model-toc a.active { border-left-color: var(--wms); color: var(--tx); background: rgba(255,180,84,.08); }
+
+.model-doc { padding: 22px 30px 34px; overflow-x: clip; }
+/* 原页面用绝对定位摆的时间轴/画板：在 wiki 里按容器宽度收住，不撑破面板 */
+.model-doc .board, .model-doc .board-body, .model-doc .board-wrap, .model-doc .pins,
+.model-doc .ruler, .model-doc .lanes, .model-doc .sv-lanes, .model-doc .fp-grid,
+.model-doc .fp-stepwrap, .model-doc .fp-procwrap, .model-doc .playhead {
+  max-width: 100%; min-width: 0;
+}
+.model-doc .d, .model-doc .snp-note { max-width: 100%; }
+.model-doc [style*="min-width"] { min-width: 0 !important; }
+.model-doc > :first-child { margin-top: 0; }
+.model-doc h1 { margin: 0 0 6px; font-size: 24px; line-height: 1.3; letter-spacing: -.01em; color: var(--tx); }
+.model-doc h2 { margin: 30px 0 10px; padding-top: 20px; border-top: 1px solid var(--line);
+  font-size: 19px; font-weight: 600; letter-spacing: 0; color: var(--tx); text-transform: none; font-family: inherit; }
+.model-doc h3 { margin: 22px 0 8px; font-size: 15.5px; font-weight: 600; color: var(--tx); letter-spacing: 0; text-transform: none; }
+.model-doc h4 { margin: 16px 0 6px; font-size: 13.5px; color: var(--tx-2); }
+.model-doc p { margin: 9px 0; color: var(--tx-2); line-height: 1.85; }
+.model-doc strong, .model-doc b { color: var(--tx); }
+.model-doc em { color: var(--shell); font-style: normal; }
+.model-doc ul, .model-doc ol { margin: 8px 0; padding-left: 22px; color: var(--tx-2); }
+.model-doc li { margin: 4px 0; line-height: 1.75; }
+.model-doc blockquote { margin: 14px 0; padding: 10px 16px; border-left: 3px solid var(--wms);
+  background: rgba(255,180,84,.07); border-radius: 0 8px 8px 0; color: var(--tx-2); }
+[data-theme="light"] .model-doc blockquote { background: rgba(138,82,0,.07); }
+.model-doc code { font: 12.5px/1.6 var(--mono); background: #191c21; padding: 1px 5px; border-radius: 4px; color: var(--tx); }
+[data-theme="light"] .model-doc code { background: #f3ecdf; }
+.model-doc pre { position: relative; background: #191c21; border: 1px solid var(--line); border-radius: 12px;
+  padding: 14px 16px; overflow: auto; margin: 14px 0; }
+[data-theme="light"] .model-doc pre { background: #faf6eb; }
+.model-doc pre code { background: none; padding: 0; font-size: 12.5px; line-height: 1.75; }
+.model-doc hr { border: 0; border-top: 1px solid var(--line); margin: 24px 0; }
+.model-doc a { color: var(--wms); }
+.model-doc a:hover { text-decoration: underline; }
+.model-doc img, .model-doc svg { max-width: 100%; height: auto; }
+.model-doc svg { display: block; margin: 14px auto; }
+.model-doc .table-wrap { overflow: auto; margin: 14px 0; border: 1px solid var(--line); border-radius: 12px; }
+.model-doc table { border-collapse: collapse; width: 100%; font-size: 13px; }
+.model-doc th, .model-doc td { border-bottom: 1px solid var(--line); padding: 8px 12px; text-align: left; vertical-align: top; }
+.model-doc th { background: var(--panel-2); color: var(--tx); font-weight: 600; }
+.model-doc tr:last-child td { border-bottom: 0; }
+
+/* 模型页原有的语义组件：只把颜色/圆角/字号对齐到 wiki 变量，保留结构 */
+.model-doc .card, .model-doc .panel, .model-doc .box, .model-doc .note-card, .model-doc .note,
+.model-doc .lane, .model-doc .stage-card, .model-doc .sec, .model-doc .wrap, .model-doc .wrap-wide {
+  max-width: none;
+}
+.model-doc .card, .model-doc .note-card, .model-doc .note, .model-doc .box {
+  border: 1px solid var(--line); border-radius: 12px; background: var(--panel-2);
+  padding: 14px 16px; margin: 14px 0;
+}
+.model-doc .card h3, .model-doc .card h4 { margin-top: 0; }
+.model-doc .chip, .model-doc .pill, .model-doc .tag {
+  display: inline-block; font: 10.5px/1.8 var(--mono); padding: 0 8px; border-radius: 5px;
+  border: 1px solid var(--line); color: var(--tx-3); margin: 0 6px 6px 0;
+}
+.model-doc .eyebrow, .model-doc .kicker, .model-doc .sec-eyebrow, .model-doc .k {
+  font: 10.5px/1.5 var(--mono); letter-spacing: .08em; text-transform: uppercase; color: var(--tx-3);
+}
+
+/* 两个 topic 之外的小组件（阶段切换、时间轴）在 wiki 内的可读性 */
+.model-doc .grid, .model-doc .grid-2, .model-doc .cards, .model-doc .lanes, .model-doc .timeline,
+.model-doc .boundary, .model-doc .latency-grid, .model-doc .stage-grid, .model-doc .jank-grid,
+.model-doc .observe-grid, .model-doc .stat-grid { display: grid; gap: 12px; }
+.model-doc .grid, .model-doc .grid-2, .model-doc .cards, .model-doc .lanes, .model-doc .boundary,
+.model-doc .stage-grid, .model-doc .jank-grid, .model-doc .observe-grid, .model-doc .stat-grid {
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+}
+.model-doc .timeline { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+.model-doc .latency-grid { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); }
+.model-doc .rail-row { display: grid; grid-template-columns: 30px 170px 1fr; gap: 10px; align-items: center;
+  padding: 9px 0; border-bottom: 1px solid var(--line); }
+.model-doc .row { display: grid; grid-template-columns: minmax(120px, 40%) 1fr; gap: 10px; padding: 6px 0;
+  border-bottom: 1px dashed rgba(255,255,255,.06); font-size: 12.5px; }
+[data-theme="light"] .model-doc .row { border-bottom-color: var(--line); }
+.model-doc .tick, .model-doc .flow-step, .model-doc .metric, .model-doc .warn-item, .model-doc .kp,
+.model-doc .obs, .model-doc .rung, .model-doc .op, .model-doc .chain div, .model-doc .stage-main {
+  border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2); padding: 10px 12px;
+}
+.model-doc .tick.active, .model-doc .is-active { border-color: var(--wms); background: rgba(255,180,84,.10); }
+.model-doc .flow-strip { display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); margin: 14px 0; }
+.model-doc .budget, .model-doc .formula { font: 12px/1.7 var(--mono); color: var(--tx-2);
+  border: 1px dashed var(--line-2); border-radius: 10px; padding: 10px 12px; margin: 14px 0; }
+.model-doc .bar { height: 8px; border-radius: 4px; background: linear-gradient(90deg, var(--wms), var(--shell)); }
+.model-doc .snp, .model-doc .snippet, .model-doc pre.code { background: #191c21; color: var(--code);
+  border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; font: 12px/1.7 var(--mono); overflow: auto; }
+[data-theme="light"] .model-doc .snp, [data-theme="light"] .model-doc .snippet,
+[data-theme="light"] .model-doc pre.code { background: #faf6eb; color: #2b2620; }
+.model-doc details { border-top: 1px solid var(--line); }
+.model-doc summary { padding: 11px 0; cursor: pointer; font-weight: 600; color: var(--tx); }
+
+/* 原模型的调用链 / 徽标等行内块：在 wiki 正文宽度内允许换行，避免横向溢出 */
+.model-doc .callchain, .model-doc .flow-strip, .model-doc .chips, .model-doc .tags,
+.model-doc .chiprow, .model-doc .hero-meta { display: flex !important; flex-wrap: wrap !important;
+  align-items: center; gap: 6px; min-width: 0; }
+.model-doc .cc, .model-doc .arr, .model-doc .chip, .model-doc .tag, .model-doc .pill {
+  max-width: 100%; min-width: 0; overflow-wrap: anywhere; white-space: normal !important;
+}
+.model-doc .cc { font: 11.5px/1.6 var(--mono); padding: 2px 8px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--panel-2); color: var(--tx-2); }
+.model-doc .arr { color: var(--tx-3); }
+.model-doc pre, .model-doc table, .model-doc .snp, .model-doc .snippet { max-width: 100%; }
+.model-doc .wrap, .model-doc .wrap-wide, .model-doc section, .model-doc .section,
+.model-doc .band, .model-doc .stage, .model-doc .stage-card { max-width: 100%; min-width: 0; box-sizing: border-box; }
+
+/* 章节内的「查看原模型」入口 */
+.model-hint { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 12px 30px 0;
+  font: 11.5px/1.6 var(--mono); color: var(--tx-3); }
+.model-hint a { color: var(--shell); text-decoration: none; }
+.model-hint a:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<div class="bg-grid" aria-hidden="true"></div>
+
+<header class="hdr">
+  <div class="hdr-main">
+    <h1>Android 一帧的完整旅程：invalidate → VSYNC → Choreographer → measure/layout/draw → RenderThread → SurfaceFlinger → 显示</h1>
+    <div class="hdr-meta">
+      <div class="kicker">AOSP · android17-release · 模型文档</div>
+      <p class="sub">docs/Model/AOSP_Frame_Rendering_Flow</p>
+    </div>
+  </div>
+  <div class="hdr-right">
+    <button class="theme-toggle" id="theme-toggle" type="button" aria-pressed="false" title="切换亮/暗色（快捷键 t）">
+      <svg class="ico-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      <svg class="ico-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1"/></svg>
+      <span class="tt-label">亮色</span>
+    </button>
+    <div class="hdr-stats"><div class="stat"><b>总览</b><span>类型</span></div><div class="stat"><b>3</b><span>小节</span></div><div class="stat"><b>65K</b><span>正文</span></div></div>
+  </div>
+</header>
+
+<main class="app">
+  <aside class="rail"><div class="phase">返回 <a href="../dist/index.html">站点索引</a> · <a href="index.html">模型索引</a></div>
+<nav class="model-nav" style="display:flex;flex-direction:column;gap:2px;margin-bottom:14px">
+<a class="model-nav-link" href="vsync-pipeline.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">一帧的旅程 · Android 渲染管线可视化（AOSP android17）</a>
+<a class="model-nav-link" href="view-frame-to-display.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">从 App VSync 到屏幕呈现｜Android 图形管线源码图解</a>
+<a class="model-nav-link" href="refresh-to-renderthread.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">一帧之前 · 从 requestLayout 到 RenderThread 接手（AOSP android17）</a>
+<a class="model-nav-link" href="renderthread-pipeline.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">RenderThread 解剖 · 一帧的 GPU 绘制流水线（AOSP android17）</a>
+<a class="model-nav-link" href="surfaceflinger-pipeline.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">SurfaceFlinger 解剖 · 从 Transaction 到扫描输出（AOSP android17）</a>
+<a class="model-nav-link" href="app-vsync-input.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">App VSYNC 后的 INPUT 阶段｜Android 17 源码图解</a>
+<a class="model-nav-link" href="app-vsync-commit.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">App VSYNC 后的 COMMIT｜Android 17 源码图解</a>
+<a class="model-nav-link" href="app-vsync-animation.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">App VSYNC 后的 ANIMATION 阶段｜Android 17 源码图解</a>
+<a class="model-nav-link" href="app-vsync-insets-animation.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">App VSYNC 后的 INSETS_ANIMATION｜Android 17 源码图解</a>
+<a class="model-nav-link" href="app-vsync-traversal.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">App VSYNC 后的 TRAVERSAL｜Android 17 源码图解</a>
+<a class="model-nav-link" href="app-renderthread-gpu-blast.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">APP 绘制完成后的 RenderThread / GPU / BLAST 流程｜Android 17</a>
+<a class="model-nav-link" href="surfaceflinger-selection-composition.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">SurfaceFlinger / HWC：选择图层、合成与呈现｜Android 17 源码文档</a>
+<a class="model-nav-link" href="input-dispatch-timeout-anr.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Input Dispatch Timeout ANR · AOSP 输入应答模型</a>
+<a class="model-nav-link" href="no-focused-window-anr.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">No Focus ANR · AOSP 焦点等待模型</a>
+<a class="model-nav-link" href="remoteviews-widget-launcher.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid transparent;color:var(--tx-2);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">RemoteViews → Widget → Launcher · AOSP 原理模型</a>
+<a class="model-nav-link is-on" href="AOSP_Frame_Rendering_Flow.html" style="display:block;padding:5px 10px 5px 12px;border-left:2px solid var(--wms);color:var(--tx);font-size:12px;line-height:1.5;text-decoration:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Android 一帧的完整旅程：从 invalidate 到屏幕显示</a>
+</nav>
+<div class="phase">本篇目录</div>
+<nav class="model-toc" id="toc"><a class="lv2" href="#一-动画模型">一、动画模型</a>
+<a class="lv2" href="#二-阶段总览">二、阶段总览</a>
+<a class="lv2" href="#三-各阶段详细介绍">三、各阶段详细介绍</a></nav></aside>
+  <section class="stage">
+    <div class="step-card is-on">
+      <div class="sc-hd"><span class="sc-n">MODEL</span><h3>Android 一帧的完整旅程：invalidate → VSYNC → Choreographer → measure/layout/draw → RenderThread → SurfaceFlinger → 显示</h3></div>
+      <p>docs/Model/AOSP_Frame_Rendering_Flow</p>
+      <div class="refs"><span class="ref"><b>来源</b> docs/Model/AOSP_Frame_Rendering_Flow</span></div>
+    </div>
+    <div class="view is-on" style="overflow:auto">
+      <div class="panel" style="margin-bottom:0">
+        <div class="panel-hd"><h2>正文</h2><span class="hint"></span></div>
+        <article class="model-doc" id="model-doc">
+
+
+<section>
+  <h2 id="一-动画模型">一、动画模型</h2>
+  <div class="card">
+    <div id="stageWrap"><svg id="stage" viewBox="0 0 1500 560" width="100%" role="img" aria-label="一帧渲染流程泳道动画"></svg></div>
+    <div class="controls">
+      <button id="btnPrev" aria-label="上一阶段">◀ 上一步</button>
+      <button id="btnPlay" aria-label="播放或暂停">⏸ 暂停</button>
+      <button id="btnNext" aria-label="下一阶段">下一步 ▶</button>
+      <button id="btnRestart">⟲ 重新开始</button>
+      <label>速度 <select id="speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select></label>
+      <input id="scrub" type="range" min="0" max="1000" value="0" aria-label="进度">
+      <span class="note">点击节点可跳转；空格 播放/暂停，← → 单步</span>
+    </div>
+    <div class="grid">
+      <div class="card" aria-live="polite">
+        <div><span id="infoNum" class="tag" style="background:var(--accent)">0</span><span id="infoLane" class="tag"></span></div>
+        <div id="infoTitle"></div>
+        <div id="infoBrief" class="note" style="font-size:13.5px;color:var(--text)"></div>
+        <ul id="infoChain"></ul>
+        <div style="margin-top:8px"><a id="infoMore" href="#model-doc">查看本阶段详细介绍与源码 ↓</a></div>
+      </div>
+      <div class="card">
+        <div class="row"><div class="lbl">Choreographer 回调队列（doFrame 内按固定顺序执行）</div><div class="chips" id="rowCb"></div></div>
+        <div class="row"><div class="lbl">View 树三大流程 / 渲染线程</div><div class="chips" id="rowView"></div></div>
+        <div class="row"><div class="lbl">本帧 GraphicBuffer 所有权状态</div><div class="chips" id="rowBuf"></div></div>
+        <div class="row"><div class="lbl">当前跨线程 / 跨进程传递的数据</div><div id="infoPacket" style="font:13px Menlo,Consolas,monospace;color:var(--hw)"></div></div>
+        <div class="note">一帧典型跨越：VSYNC-app（应用开始绘制）→ VSYNC-sf（SF 合成）→ 下一个 HW VSYNC（面板扫描）。三者由同一个 VSyncPredictor 模型按不同 offset 推算。</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2 id="二-阶段总览">二、阶段总览</h2>
+  <div class="card"><div class="table-wrap"><table id="overview"><thead><tr><th>#</th><th>阶段</th><th>进程 / 线程</th><th>入口函数</th><th>产出 / 交给下一阶段</th></tr></thead><tbody></tbody></table></div></div>
+</section>
+
+<section>
+  <h2 id="三-各阶段详细介绍">三、各阶段详细介绍</h2>
+  <div class="note">源码链接指向 GitHub 仓库 yuchuangu85/AOSP_Frameworks 的 main 分支并带行号；同时给出本地相对路径（相对仓库根目录）。代码片段为节选，“...”表示省略。</div>
+  <div id="details"></div>
+</section>
+
+<footer style="padding:10px 28px 30px" class="note">提示：真实系统中 VSYNC-app 与 VSYNC-sf 的相位差、buffer 数量、是否走 GPU 合成等都受设备配置影响；可结合 Perfetto 中的 Choreographer#doFrame、DrawFrames、queueBuffer、commit、composite、HWC present 等 trace 标签对照本页阅读。</footer>
+
+
+</body>
+</html>
+
+<script>
+'use strict';
+const GH = 'https://github.com/yuchuangu85/AOSP_Frameworks/blob/main/';
+const P = {
+  View: 'base/core/java/android/view/View.java',
+  VG: 'base/core/java/android/view/ViewGroup.java',
+  VRI: 'base/core/java/android/view/ViewRootImpl.java',
+  Cho: 'base/core/java/android/view/Choreographer.java',
+  DER: 'base/core/java/android/view/DisplayEventReceiver.java',
+  DERjni: 'base/core/jni/android_view_DisplayEventReceiver.cpp',
+  DED: 'native/libs/gui/DisplayEventDispatcher.cpp',
+  TR: 'base/core/java/android/view/ThreadedRenderer.java',
+  HR: 'base/graphics/java/android/graphics/HardwareRenderer.java',
+  HRjni: 'base/libs/hwui/jni/android_graphics_HardwareRenderer.cpp',
+  RP: 'base/libs/hwui/renderthread/RenderProxy.cpp',
+  DFT: 'base/libs/hwui/renderthread/DrawFrameTask.cpp',
+  CC: 'base/libs/hwui/renderthread/CanvasContext.cpp',
+  RN: 'base/libs/hwui/RenderNode.cpp',
+  SGL: 'base/libs/hwui/pipeline/skia/SkiaOpenGLPipeline.cpp',
+  SP: 'base/libs/hwui/pipeline/skia/SkiaPipeline.cpp',
+  EGL: 'base/libs/hwui/renderthread/EglManager.cpp',
+  Surf: 'native/libs/gui/Surface.cpp',
+  BQP: 'native/libs/gui/BufferQueueProducer.cpp',
+  BBQ: 'native/libs/gui/BLASTBufferQueue.cpp',
+  SCC: 'native/libs/gui/SurfaceComposerClient.cpp',
+  ET: 'native/services/surfaceflinger/Scheduler/EventThread.cpp',
+  VDTQ: 'native/services/surfaceflinger/Scheduler/VSyncDispatchTimerQueue.cpp',
+  VP: 'native/services/surfaceflinger/Scheduler/VSyncPredictor.cpp',
+  MQ: 'native/services/surfaceflinger/Scheduler/MessageQueue.cpp',
+  Sch: 'native/services/surfaceflinger/Scheduler/Scheduler.cpp',
+  SF: 'native/services/surfaceflinger/SurfaceFlinger.cpp',
+  TH: 'native/services/surfaceflinger/FrontEnd/TransactionHandler.cpp',
+  Layer: 'native/services/surfaceflinger/Layer.cpp',
+  CE: 'native/services/surfaceflinger/CompositionEngine/src/CompositionEngine.cpp',
+  Out: 'native/services/surfaceflinger/CompositionEngine/src/Output.cpp',
+  Disp: 'native/services/surfaceflinger/CompositionEngine/src/Display.cpp',
+  HWC: 'native/services/surfaceflinger/DisplayHardware/HWComposer.cpp',
+  HWC2: 'native/services/surfaceflinger/DisplayHardware/HWC2.cpp',
+};
+
+// 泳道：y 为泳道中心线
+const LANES = {
+  ui:  { name: 'UI 主线程',            proc: 'App 进程',          y: 95,  color: 'var(--ui)' },
+  rt:  { name: 'RenderThread',          proc: 'App 进程',          y: 165, color: 'var(--rt)' },
+  bq:  { name: 'BufferQueue / BLAST',   proc: 'App 进程',          y: 235, color: 'var(--bq)' },
+  sch: { name: 'Scheduler / EventThread', proc: 'SurfaceFlinger 进程', y: 320, color: 'var(--sch)' },
+  sf:  { name: 'SF 主线程',             proc: 'SurfaceFlinger 进程', y: 390, color: 'var(--sf)' },
+  hw:  { name: 'HWC HAL / DPU / 面板',  proc: '硬件 / HAL',         y: 475, color: 'var(--hw)' },
+};
+const PROCS = [
+  { name: 'App 进程', y1: 58, y2: 270, color: 'rgba(76,195,138,.05)' },
+  { name: 'SurfaceFlinger 进程', y1: 284, y2: 425, color: 'rgba(88,166,255,.05)' },
+  { name: '硬件 / HAL', y1: 439, y2: 510, color: 'rgba(229,192,123,.05)' },
+];
+const CB_ITEMS = ['INPUT', 'ANIMATION', 'INSETS_ANIMATION', 'TRAVERSAL', 'COMMIT'];
+const VIEW_ITEMS = ['measure', 'layout', 'draw(录制 DisplayList)', 'sync 到 RT', 'GPU 绘制'];
+const BUF_ITEMS = ['FREE', 'DEQUEUED(RT 绘制中)', 'QUEUED', 'ACQUIRED(BLAST)', '事务中→SF', 'LATCHED', '合成/显示中', 'RELEASED→FREE'];
+
+const R = String.raw;
+const STAGES = [
+{ lane:'ui', short:'请求刷新', title:'应用请求刷新：invalidate / requestLayout → scheduleTraversals',
+  packet:'dirty 标记 + TraversalRunnable', edge:'postCallback', entry:'View.invalidate() / requestLayout()', output:'CALLBACK_TRAVERSAL 入队 + 同步屏障',
+  brief:'View 内容或尺寸变化后调用 invalidate()/requestLayout()，请求沿父链冒泡到 ViewRootImpl，由 scheduleTraversals() 插入同步屏障并向 Choreographer 注册 TRAVERSAL 回调。',
+  points:[
+    '硬件加速下 ViewGroup.invalidateChild() 走 fast path：onDescendantInvalidated() 一路上传到 ViewRootImpl.invalidate()，不再逐级计算脏区。',
+    'requestLayout() 给自己打上 PFLAG_FORCE_LAYOUT | PFLAG_INVALIDATED，并递归调用 mParent.requestLayout()，最终设置 ViewRootImpl.mLayoutRequested。',
+    'mTraversalScheduled 保证一帧内多次请求只调度一次遍历（合帧）。',
+    'postSyncBarrier() 让之后的同步消息被挡住，只有异步消息（VSYNC、doFrame）能先执行，保证遍历尽早发生。'],
+  chain:['View.invalidate()','View.invalidateInternal()  // 置 PFLAG_DIRTY / PFLAG_INVALIDATED','ViewGroup.invalidateChild() → onDescendantInvalidated()','ViewRootImpl.invalidate() / requestLayout()','ViewRootImpl.scheduleTraversals()','MessageQueue.postSyncBarrier()','Choreographer.postCallback(CALLBACK_TRAVERSAL, mTraversalRunnable)'],
+  codes:[
+   {f:'VG', l:6106, t:R`public final void invalidateChild(View child, final Rect dirty) {
+    final AttachInfo attachInfo = mAttachInfo;
+    if (attachInfo != null && attachInfo.mHardwareAccelerated) {
+        // HW accelerated fast path
+        onDescendantInvalidated(child, child);
+        return;
+    }
+    ...`},
+   {f:'VRI', l:2632, t:R`public void requestLayout() {
+    if (!mHandlingLayoutInLayoutRequest) {
+        checkThread();
+        mLayoutRequested = true;
+        scheduleTraversals();
+    }
+}
+...
+void invalidate() {
+    mDirty.set(0, 0, mWidth, mHeight);
+    if (!mWillDrawSoon) {
+        scheduleTraversals();
+    }
+}`},
+   {f:'VRI', l:3085, t:R`void scheduleTraversals() {
+    if (!mTraversalScheduled) {
+        mTraversalScheduled = true;
+        ...
+        mTraversalBarrier = mQueue.postSyncBarrier();
+        mChoreographer.postCallback(
+                Choreographer.CALLBACK_TRAVERSAL, mTraversalRunnable, null);
+        notifyRendererOfFramePending();
+        pokeDrawLockIfNeeded();
+    }
+}`}]},
+
+{ lane:'ui', short:'请求VSYNC', title:'Choreographer 请求下一个 VSYNC', ipc:true,
+  packet:'requestNextVsync()', edge:'Binder', entry:'Choreographer.postCallbackDelayedInternal()', output:'EventThreadConnection 置为 Single 请求',
+  brief:'回调入队后 Choreographer 调用 scheduleFrameLocked()，经 DisplayEventReceiver → JNI → DisplayEventDispatcher，通过 Binder 调用 SF 端 EventThreadConnection.requestNextVsync()。',
+  points:[
+    'Choreographer 内部有 5 个按类型划分的 CallbackQueue，postCallback 只负责入队，真正请求 VSYNC 的是 scheduleFrameLocked()。',
+    'mFrameScheduled 防止同一帧重复请求；VSYNC 是“按需订阅”，应用不请求就不会收到，从而省电。',
+    '若当前不在 Looper 线程，则投递 MSG_DO_SCHEDULE_VSYNC 异步消息到队首再请求。'],
+  chain:['Choreographer.postCallback() → postCallbackDelayedInternal()','mCallbackQueues[type].addCallbackLocked()','Choreographer.scheduleFrameLocked()','Choreographer.scheduleVsyncLocked()','DisplayEventReceiver.scheduleVsync() → nativeScheduleVsync()','DisplayEventDispatcher::scheduleVsync()','DisplayEventReceiver::requestNextVsync()  // Binder → SF'],
+  codes:[
+   {f:'Cho', l:612, t:R`private void postCallbackDelayedInternal(int callbackType,
+        Object action, Object token, long delayMillis) {
+    ...
+    synchronized (mLock) {
+        final long now = SystemClock.uptimeMillis();
+        final long dueTime = now + delayMillis;
+        mCallbackQueues[callbackType].addCallbackLocked(dueTime, action, token);
+
+        if (dueTime <= now) {
+            scheduleFrameLocked(now);
+        } else { ... MSG_DO_SCHEDULE_CALLBACK ... }
+    }
+}`},
+   {f:'Cho', l:872, t:R`private void scheduleFrameLocked(long now) {
+    if (!mFrameScheduled) {
+        mFrameScheduled = true;
+        if (USE_VSYNC) {
+            if (isRunningOnLooperThreadLocked()) {
+                scheduleVsyncLocked();
+            } else {
+                Message msg = mHandler.obtainMessage(MSG_DO_SCHEDULE_VSYNC);
+                msg.setAsynchronous(true);
+                mHandler.sendMessageAtFrontOfQueue(msg);
+            }
+        } ...`},
+   {f:'DED', l:80, t:R`status_t DisplayEventDispatcher::scheduleVsync() {
+    if (!mWaitingForVsync) {
+        ...
+        status_t status = mReceiver.requestNextVsync();
+        ...
+        mWaitingForVsync = true;
+        mLastScheduleVsyncTime = systemTime(SYSTEM_TIME_MONOTONIC);
+    }
+    return OK;
+}`}]},
+
+{ lane:'sch', short:'VSYNC-app', title:'SurfaceFlinger EventThread 生成 VSYNC-app', vsync:'VSYNC-app', ipc:true,
+  packet:'DisplayEventReceiver::Event(VSYNC)', edge:'BitTube socket', entry:'EventThread::requestNextVsync()', output:'带 FrameTimeline 的 VSYNC 事件写入 app fd',
+  brief:'EventThread 收到请求后，向 VSyncDispatchTimerQueue 注册定时；定时器根据 VSyncPredictor 预测的下一次 HW VSYNC 减去 app 的 workDuration/readyDuration 唤醒，生成 VSYNC 事件并经 BitTube 写给应用。',
+  points:[
+    'VSYNC-app 是软件信号：VSyncPredictor 用硬件 VSYNC 采样拟合周期和相位，不需要每帧打开硬件 VSYNC。',
+    'Single 请求被消费后变为 SingleSuppressCallback，再下一次变为 None；所以应用每帧都要重新 requestNextVsync。',
+    'dispatchEvent() 为每个连接生成多个 FrameTimeline（vsyncId / deadline / expectedPresentTime），后续用于帧对齐与卡顿归因。'],
+  chain:['EventThreadConnection::requestNextVsync()','EventThread::requestNextVsync()  // vsyncRequest = Single, notify_all','EventThread::threadMain() → mVsyncRegistration.schedule(workDuration, readyDuration)','VSyncDispatchTimerQueue::timerCallback()','EventThread::onVsync()  // mPendingEvents.push_back(makeVSync(...))','EventThread::dispatchEvent() → generateFrameTimeline()','EventThreadConnection::postEvent() → BitTube::sendObjects()'],
+  codes:[
+   {f:'ET', l:417, t:R`void EventThread::requestNextVsync(const sp<EventThreadConnection>& connection) {
+    mCallback.resync(IEventThreadCallback::ResyncCaller::RequestNextVsync);
+
+    std::lock_guard<std::mutex> lock(mMutex);
+
+    if (connection->vsyncRequest == VSyncRequest::None) {
+        connection->vsyncRequest = VSyncRequest::Single;
+        mCondition.notify_all();
+    } else if (connection->vsyncRequest == VSyncRequest::SingleSuppressCallback) {
+        connection->vsyncRequest = VSyncRequest::Single;
+    }
+}`},
+   {f:'ET', l:597, t:R`// EventThread::threadMain() 片段
+if (mState == State::VSync) {
+    const auto scheduleResult = mVsyncRegistration.schedule(
+            {.workDuration = mWorkDuration.get().count(),
+             .readyDuration = mReadyDuration.count(),
+             .lastVsync = mLastVsyncCallbackTime.ns(),
+             .committedVsyncOpt = mLastCommittedVsyncTime.ns()});
+    ...
+} else {
+    mVsyncRegistration.cancel();
+}`},
+   {f:'ET', l:472, t:R`void EventThread::onVsync(nsecs_t vsyncTime, nsecs_t wakeupTime, nsecs_t readyTime) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    mLastVsyncCallbackTime = TimePoint::fromNs(vsyncTime);
+    ...
+    mPendingEvents.push_back(makeVSync(mVsyncSchedule->getPhysicalDisplayId(), wakeupTime,
+                                       ++mVSyncState->count, vsyncTime, readyTime));
+    mCondition.notify_all();
+}`},
+   {f:'ET', l:771, t:R`void EventThread::dispatchEvent(const DisplayEventReceiver::Event& event,
+                                const DisplayEventConsumers& consumers) {
+    for (const auto& consumer : consumers) {
+        DisplayEventReceiver::Event copy = event;
+        if (event.header.type == DisplayEventType::DISPLAY_EVENT_VSYNC) {
+            const Period frameInterval = mCallback.getVsyncPeriod(consumer->mOwnerUid);
+            copy.vsync.vsyncData.frameInterval = frameInterval.ns();
+            generateFrameTimeline(copy.vsync.vsyncData, frameInterval.ns(), ...);
+        }
+        switch (consumer->postEvent(copy)) { ... }`}]},
+
+{ lane:'ui', short:'收到VSYNC', title:'应用收到 VSYNC：fd 回调 → JNI → FrameDisplayEventReceiver',
+  packet:'Message(async, when = vsync 时间)', edge:'Handler 异步消息', entry:'DisplayEventDispatcher::handleEvent()', output:'异步消息 → doFrame()',
+  brief:'App 主线程 Looper 监听 BitTube 的 fd，可读时回调 handleEvent()，读出事件只保留最新一个 VSYNC，经 JNI 调到 Java 层 onVsync()，再投递一条异步消息执行 doFrame()。',
+  points:[
+    'processPendingEvents() 会把积压的 VSYNC 读完，只保留最新的那个（旧的直接丢弃）。',
+    'onVsync() 不直接调 doFrame，而是 sendMessageAtTime(异步消息, VSYNC 时间戳)：配合同步屏障优先执行，又不会饿死比 VSYNC 更早的消息。',
+    '若等待 VSYNC 超过 WAITING_FOR_VSYNC_TIMEOUT，会伪造一个 VSYNC 防止界面卡死。'],
+  chain:['Looper (epoll) fd 可读','DisplayEventDispatcher::handleEvent()','DisplayEventDispatcher::processPendingEvents()  // 只保留最后一个 VSYNC','NativeDisplayEventReceiver::dispatchVsync()  // JNI CallVoidMethod','DisplayEventReceiver.dispatchVsync() → onVsync()','FrameDisplayEventReceiver.onVsync()  // msg.setAsynchronous(true)','FrameDisplayEventReceiver.run() → Choreographer.doFrame()'],
+  codes:[
+   {f:'DED', l:114, t:R`int DisplayEventDispatcher::handleEvent(int, int events, void*) {
+    ...
+    // Drain all pending events, keep the last vsync.
+    nsecs_t vsyncTimestamp;
+    PhysicalDisplayId vsyncDisplayId;
+    uint32_t vsyncCount;
+    VsyncEventData vsyncEventData;
+    if (processPendingEvents(&vsyncTimestamp, &vsyncDisplayId, &vsyncCount, &vsyncEventData)) {
+        ...
+        mWaitingForVsync = false;
+        mLastVsyncCount = vsyncCount;
+        dispatchVsync(vsyncTimestamp, vsyncDisplayId, vsyncCount, vsyncEventData);
+    }
+    ...`},
+   {f:'Cho', l:1567, t:R`public void onVsync(long timestampNanos, long physicalDisplayId, int frame,
+        VsyncEventData vsyncEventData) {
+    ...
+    mTimestampNanos = timestampNanos;
+    mFrame = frame;
+    mLastVsyncEventData.copyFrom(vsyncEventData);
+    Message msg = Message.obtain(mHandler, this);
+    msg.setAsynchronous(true);
+    mHandler.sendMessageAtTime(msg, timestampNanos / TimeUtils.NANOS_PER_MS);
+    ...
+}
+
+@Override
+public void run() {
+    mHavePendingVsync = false;
+    doFrame(mTimestampNanos, mFrame, mLastVsyncEventData);
+}`}]},
+
+{ lane:'ui', short:'doFrame', title:'Choreographer.doFrame()：按顺序处理 5 类 callback',
+  packet:'frameTimeNanos + FrameTimeline', edge:'CALLBACK_TRAVERSAL', entry:'Choreographer.doFrame()', output:'执行 TraversalRunnable',
+  brief:'doFrame 先做掉帧/抖动检测并锁定动画时钟，然后严格按 INPUT → ANIMATION → INSETS_ANIMATION → TRAVERSAL → COMMIT 执行各队列中已到期的回调。',
+  points:[
+    'jitter ≥ 一个帧间隔时把 frameTime 对齐到最近的 VSYNC，并在跳帧 ≥ 30 时打印 “Skipped N frames!”。',
+    'INPUT：批量输入事件（ConsumeBatchedInputRunnable），让触摸与绘制在同一帧对齐。',
+    'ANIMATION：ValueAnimator / postFrameCallback，统一使用本帧 frameTimeNanos，保证动画同步。',
+    'INSETS_ANIMATION：WindowInsets 动画（如输入法弹出），排在普通动画之后、遍历之前。',
+    'TRAVERSAL：ViewRootImpl 的 measure / layout / draw。',
+    'COMMIT：帧后收尾；若此时已落后 ≥ 2 帧，会修正 frameTime，避免下一帧时间倒退。',
+    'doCallbacks 用 “now” 判断到期，所以 INPUT 阶段新 post 的动画可以在同一帧的 ANIMATION 阶段执行。'],
+  chain:['Choreographer.doFrame()  // jitter / skippedFrames 检测','mFrameInfo.setVsync(...)  AnimationUtils.lockAnimationClock()','doCallbacks(CALLBACK_INPUT)','doCallbacks(CALLBACK_ANIMATION)','doCallbacks(CALLBACK_INSETS_ANIMATION)','doCallbacks(CALLBACK_TRAVERSAL)  // → ViewRootImpl.doTraversal()','doCallbacks(CALLBACK_COMMIT)'],
+  codes:[
+   {f:'Cho', l:1074, t:R`startNanos = System.nanoTime();
+final long jitterNanos = startNanos - frameTimeNanos;
+if (jitterNanos >= frameIntervalNanos) {
+    frameTimeNanos = startNanos;
+    ...
+        long lastFrameOffset = jitterNanos % frameIntervalNanos;
+        frameTimeNanos = frameTimeNanos - lastFrameOffset;
+        final long skippedFrames = jitterNanos / frameIntervalNanos;
+        if (skippedFrames >= SKIPPED_FRAME_WARNING_LIMIT) {
+            Log.i(TAG, "Skipped " + skippedFrames + " frames!  "
+                    + "The application may be doing too much work on its main "
+                    + "thread.");
+        }
+    ...
+}`},
+   {f:'Cho', l:1153, t:R`AnimationUtils.lockAnimationClock(frameTimeNanos / TimeUtils.NANOS_PER_MS,
+        timeline.mExpectedPresentationTimeNanos);
+
+mFrameInfo.markInputHandlingStart();
+doCallbacks(Choreographer.CALLBACK_INPUT, frameIntervalNanos);
+
+mFrameInfo.markAnimationsStart();
+doCallbacks(Choreographer.CALLBACK_ANIMATION, frameIntervalNanos);
+doCallbacks(Choreographer.CALLBACK_INSETS_ANIMATION, frameIntervalNanos);
+
+mFrameInfo.markPerformTraversalsStart();
+doCallbacks(Choreographer.CALLBACK_TRAVERSAL, frameIntervalNanos);
+
+doCallbacks(Choreographer.CALLBACK_COMMIT, frameIntervalNanos);`},
+   {f:'Cho', l:1184, t:R`void doCallbacks(int callbackType, long frameIntervalNanos) {
+    CallbackRecord callbacks;
+    ...
+    synchronized (mLock) {
+        final long now = System.nanoTime();
+        callbacks = mCallbackQueues[callbackType].extractDueCallbacksLocked(
+                now / TimeUtils.NANOS_PER_MS);
+        if (callbacks == null) {
+            return;
+        }
+        ...
+    }
+    try {
+        Trace.traceBegin(Trace.TRACE_TAG_VIEW, CALLBACK_TRACE_TITLES[callbackType]);
+        for (CallbackRecord c = callbacks; c != null; c = c.next) {
+            c.run(mFrameData);
+        }
+    } finally { ... recycleCallbackLocked ... }
+}`}]},
+
+{ lane:'ui', short:'measure', title:'performTraversals() 与测量 measure',
+  packet:'MeasureSpec(mode + size)', edge:'', entry:'ViewRootImpl.doTraversal()', output:'每个 View 的 mMeasuredWidth/Height',
+  brief:'TRAVERSAL 回调执行 doTraversal()：移除同步屏障，进入 performTraversals() 总控函数。它计算窗口尺寸、必要时 relayoutWindow()，再调用 performMeasure() 从 DecorView 开始递归测量。',
+  points:[
+    'performTraversals 是三大流程的总控：measureHierarchy → relayoutWindow(WMS) → performMeasure → performLayout → dispatchOnPreDraw → performDraw。',
+    'relayoutWindow() 通过 Binder 让 WMS 计算窗口帧并可能更新 SurfaceControl / BLAST 尺寸，只在窗口属性或尺寸变化时发生。',
+    'View.measure() 带缓存：没有 PFLAG_FORCE_LAYOUT 且 MeasureSpec 未变化时直接跳过 onMeasure()。',
+    'MeasureSpec 由父容器的约束和子 View 的 LayoutParams 组合而成：EXACTLY / AT_MOST / UNSPECIFIED。'],
+  chain:['TraversalRunnable.run() → ViewRootImpl.doTraversal()','mQueue.removeSyncBarrier(mTraversalBarrier)','ViewRootImpl.performTraversals()','measureHierarchy() / relayoutWindow()','ViewRootImpl.performMeasure() → mView.measure()','View.measure() → onMeasure()  // DecorView → FrameLayout → ...','ViewGroup.measureChildWithMargins() → child.measure()'],
+  codes:[
+   {f:'VRI', l:3123, t:R`void doTraversal() {
+    if (mTraversalScheduled) {
+        mTraversalScheduled = false;
+        mQueue.removeSyncBarrier(mTraversalBarrier);
+        performTraversals();
+    }
+}`},
+   {f:'VRI', l:3574, t:R`private void performTraversals() {
+    ...
+    windowSizeMayChange |= measureHierarchy(host, lp, ...);          // L3749
+    ...
+    relayoutResult = relayoutWindow(params, viewVisibility, insetsPending); // L3891
+    ...
+    performMeasure(childWidthMeasureSpec, childHeightMeasureSpec);   // L4211
+    ...
+    performLayout(lp, mWidth, mHeight);                              // L4293
+    ...
+    boolean cancelDueToPreDrawListener = mAttachInfo.mTreeObserver.dispatchOnPreDraw(); // L4492
+    ...
+    if (!performDraw(mActiveSurfaceSyncGroup)) { ... }               // L4557
+}`},
+   {f:'View', l:28542, t:R`public final void measure(int widthMeasureSpec, int heightMeasureSpec) {
+    ...
+    final boolean forceLayout = (mPrivateFlags & PFLAG_FORCE_LAYOUT) == PFLAG_FORCE_LAYOUT;
+    final boolean specChanged = widthMeasureSpec != mOldWidthMeasureSpec
+            || heightMeasureSpec != mOldHeightMeasureSpec;
+    ...
+    if (forceLayout || needsLayout) {
+        mPrivateFlags &= ~PFLAG_MEASURED_DIMENSION_SET;
+        ...
+        if (cacheIndex < 0) {
+            // measure ourselves, this should set the measured dimension flag back
+            onMeasure(widthMeasureSpec, heightMeasureSpec);
+            ...
+        }
+        ...
+        mPrivateFlags |= PFLAG_LAYOUT_REQUIRED;
+    }
+    ...`}]},
+
+{ lane:'ui', short:'layout', title:'布局 layout：确定每个 View 的位置',
+  packet:'mLeft / mTop / mRight / mBottom', edge:'', entry:'ViewRootImpl.performLayout()', output:'View 树的最终坐标',
+  brief:'performLayout() 以测量结果调用 DecorView.layout(0, 0, w, h)。View.layout() 通过 setFrame() 记录四个边界，若位置变化或带 PFLAG_LAYOUT_REQUIRED，再调用 onLayout() 摆放子 View。',
+  points:[
+    'setFrame() 比较新旧边界，尺寸变化会触发 onSizeChanged() 并 invalidate。',
+    '布局期间调用 requestLayout() 会被 requestLayoutDuringLayout() 收集，在本次布局结束后二次处理，避免死循环。',
+    'layout 结束后分发 OnGlobalLayoutListener（dispatchOnGlobalLayout）。'],
+  chain:['ViewRootImpl.performLayout()','host.layout(0, 0, measuredW, measuredH)','View.layout() → setFrame() / setOpticalFrame()','View.onLayout()  // ViewGroup 子类遍历 child.layout()','处理 mLayoutRequesters（布局中途的 requestLayout）','ViewTreeObserver.dispatchOnGlobalLayout()'],
+  codes:[
+   {f:'VRI', l:5148, t:R`private void performLayout(WindowManager.LayoutParams lp, int desiredWindowWidth,
+        int desiredWindowHeight) {
+    mScrollMayChange = true;
+    mInLayout = true;
+
+    final View host = mView;
+    ...
+    Trace.traceBegin(Trace.TRACE_TAG_VIEW, "layout");
+    try {
+        host.layout(0, 0, host.getMeasuredWidth(), host.getMeasuredHeight());
+
+        mInLayout = false;
+        ...`},
+   {f:'View', l:25798, t:R`public void layout(int l, int t, int r, int b) {
+    ...
+    boolean changed = isLayoutModeOptical(mParent) ?
+            setOpticalFrame(l, t, r, b) : setFrame(l, t, r, b);
+
+    if (changed || (mPrivateFlags & PFLAG_LAYOUT_REQUIRED) == PFLAG_LAYOUT_REQUIRED) {
+        ...
+        onLayout(changed, l, t, r, b);
+        ...
+        mPrivateFlags &= ~PFLAG_LAYOUT_REQUIRED;
+        ...`}]},
+
+{ lane:'ui', short:'draw', title:'绘制 draw：录制 DisplayList（RenderNode）',
+  packet:'RenderNode 树（staging DisplayList）', edge:'JNI 同步', entry:'ViewRootImpl.performDraw()', output:'更新后的 RenderNode / DisplayList',
+  brief:'performDraw() → draw()：硬件加速时调用 ThreadedRenderer.draw()。UI 线程不产生像素，只把每个 View 的绘制命令录制到 RenderNode 的 DisplayList 中，最后调用 syncAndDrawFrame() 交给 RenderThread。',
+  points:[
+    'updateDisplayListIfDirty()：只有被 invalidate（PFLAG_INVALIDATED）的 View 才重新录制；其它 View 复用旧 DisplayList，只递归通知子 View。',
+    '属性动画（translation / alpha 等）只改 RenderNode 属性，不需要重新录制 DisplayList。',
+    'View.draw() 固定顺序：背景 → onDraw → dispatchDraw(子 View) → 前景 / 滚动条 → 焦点高亮。',
+    '软件绘制（drawSoftware）走 Surface.lockCanvas / unlockCanvasAndPost，本页以硬件加速为主线。'],
+  chain:['ViewRootImpl.performDraw() → draw(fullRedrawNeeded, ...)','ThreadedRenderer.draw(mView, mAttachInfo, this)','updateRootDisplayList() → updateViewTreeDisplayList()','View.updateDisplayListIfDirty()','RenderNode.beginRecording() → RecordingCanvas','View.draw(canvas): drawBackground / onDraw / dispatchDraw / onDrawForeground','RenderNode.endRecording()','HardwareRenderer.syncAndDrawFrame(frameInfo)'],
+  codes:[
+   {f:'VRI', l:5869, t:R`if (isHardwareEnabled()) {
+    ...
+    long timeNs = SystemClock.uptimeNanos();
+    mAttachInfo.mThreadedRenderer.draw(mView, mAttachInfo, this);
+    ...
+} else {
+    ...
+    if (!drawSoftware(surface, mAttachInfo, xOffset, yOffset,
+            scalingRequired, dirty, surfaceInsets)) { ... }
+}`},
+   {f:'TR', l:828, t:R`void draw(View view, AttachInfo attachInfo, DrawCallbacks callbacks) {
+    attachInfo.mViewRootImpl.mViewFrameInfo.markDrawStart();
+
+    updateRootDisplayList(view, callbacks);
+    ...
+    final FrameInfo frameInfo = attachInfo.mViewRootImpl.getUpdatedFrameInfo();
+
+    int syncResult = syncAndDrawFrame(frameInfo);
+    if ((syncResult & SYNC_LOST_SURFACE_REWARD_IF_FOUND) != 0) { ... requestLayout(); }
+    if ((syncResult & SYNC_REDRAW_REQUESTED) != 0) {
+        attachInfo.mViewRootImpl.invalidate();
+    }
+}`},
+   {f:'View', l:24064, t:R`public RenderNode updateDisplayListIfDirty() {
+    final RenderNode renderNode = mRenderNode;
+    ...
+    if ((mPrivateFlags & PFLAG_DRAWING_CACHE_VALID) == 0
+            || !renderNode.hasDisplayList()
+            || (mRecreateDisplayList)) {
+        if (renderNode.hasDisplayList() && !mRecreateDisplayList) {
+            ...
+            dispatchGetDisplayList();
+            return renderNode; // no work needed
+        }
+        mRecreateDisplayList = true;
+        ...
+        final RecordingCanvas canvas = renderNode.beginRecording(width, height);
+        try {
+            ...
+                if ((mPrivateFlags & PFLAG_SKIP_DRAW) == PFLAG_SKIP_DRAW) {
+                    dispatchDraw(canvas);
+                    ...
+                } else {
+                    draw(canvas);
+                }
+        } finally {
+            renderNode.endRecording();
+            ...`},
+   {f:'View', l:25251, t:R`public void draw(@NonNull Canvas canvas) {
+    ...
+    // Step 1, draw the background, if needed
+    drawBackground(canvas);
+    ...
+        // Step 3, draw the content
+        onDraw(canvas);
+        // Step 4, draw the children
+        dispatchDraw(canvas);
+        ...
+        // Step 6, draw decorations (foreground, scrollbars)
+        onDrawForeground(canvas);
+        // Step 7, draw the default focus highlight
+        drawDefaultFocusHighlight(canvas);
+    ...`}]},
+
+{ lane:'rt', short:'同步树', title:'RenderThread 同步帧状态：syncFrameState / prepareTree',
+  packet:'staging → render 属性与 DisplayList', edge:'unblockUiThread()', entry:'RenderProxy::syncAndDrawFrame()', output:'RenderThread 侧的渲染树；UI 线程被放行',
+  brief:'JNI 进入 RenderProxy → DrawFrameTask::drawFrame()，UI 线程 postAndWait() 阻塞；RenderThread 执行 syncFrameState()：makeCurrent、处理 Layer 更新、prepareTree() 把 RenderNode 的 staging 数据推送为 render 数据，完成后立即 unblockUiThread()。',
+  points:[
+    'RenderNode 有 staging / render 两份数据：UI 线程只写 staging，同步阶段在 RenderThread 上推送，之后两线程互不干扰。',
+    'UI 线程只在 sync 期间短暂阻塞，返回后继续执行 COMMIT 回调与下一条消息，与 RenderThread 的 GPU 绘制并行，这就是“双线程流水线”。',
+    'RenderThread 动画（RenderNodeAnimator、波纹）在 prepareTree 时由 AnimationContext 推进。',
+    '纹理上传等需要 UI 线程数据的操作若不能提前完成，canUnblockUiThread 为 false，UI 线程要等到绘制结束才放行。'],
+  chain:['HardwareRenderer.syncAndDrawFrame() → nSyncAndDrawFrame()','android_view_ThreadedRenderer_syncAndDrawFrame()  // JNI','RenderProxy::syncAndDrawFrame() → DrawFrameTask::drawFrame()','DrawFrameTask::postAndWait()  // UI 线程 mSignal.wait()','DrawFrameTask::run()  // RenderThread','DrawFrameTask::syncFrameState() → CanvasContext::prepareTree()','RenderNode::prepareTree() → pushStagingPropertiesChanges / syncDisplayList','DrawFrameTask::unblockUiThread()'],
+  codes:[
+   {f:'DFT', l:72, t:R`int DrawFrameTask::drawFrame() {
+    LOG_ALWAYS_FATAL_IF(!mContext, "Cannot drawFrame with no CanvasContext!");
+
+    mSyncResult = SyncResult::OK;
+    mSyncQueued = systemTime(SYSTEM_TIME_MONOTONIC);
+    postAndWait();
+
+    return mSyncResult;
+}
+
+void DrawFrameTask::postAndWait() {
+    ATRACE_CALL();
+    AutoMutex _lock(mLock);
+    mRenderThread->queue().post([this]() { run(); });
+    mSignal.wait(mLock);
+}`},
+   {f:'DFT', l:89, t:R`void DrawFrameTask::run() {
+    const int64_t vsyncId = mFrameInfo[static_cast<int>(FrameInfoIndex::FrameTimelineVsyncId)];
+    ATRACE_FORMAT("DrawFrames %" PRId64, vsyncId);
+    ...
+    {
+        TreeInfo info(TreeInfo::MODE_FULL, *mContext);
+        ...
+        canUnblockUiThread = syncFrameState(info);
+        canDrawThisFrame = !info.out.skippedFrameReason.has_value();
+        ...
+    }
+    ...
+    // From this point on anything in "this" is *UNSAFE TO ACCESS*
+    if (canUnblockUiThread) {
+        unblockUiThread();
+    }
+    ...
+    if (CC_LIKELY(canDrawThisFrame)) {
+        context->draw(solelyTextureViewUpdates);
+    } else { ... }
+    ...`},
+   {f:'CC', l:486, t:R`// CanvasContext::prepareTree() 片段
+mAnimationContext->startFrame(info.mode);
+...
+for (const sp<RenderNode>& node : mRenderNodes) {
+    // Only the primary target node will be drawn full - all other nodes would get drawn in
+    // real time mode. In case of a window, the primary node is the window content and the other
+    // node(s) are non client / filler nodes.
+    info.mode = (node.get() == target ? TreeInfo::MODE_FULL : TreeInfo::MODE_RT_ONLY);
+    node->prepareTree(info);
+    ...
+}
+mAnimationContext->runRemainingAnimations(info);`}]},
+
+{ lane:'rt', short:'GPU绘制', title:'RenderThread 绘制：dequeueBuffer → Skia/GPU → swapBuffers',
+  packet:'GraphicBuffer + acquire fence', edge:'queueBuffer', entry:'CanvasContext::draw()', output:'已入队（QUEUED）的 buffer，GPU 可能仍在执行',
+  brief:'CanvasContext::draw() 计算脏区，getFrame() 通过 EGL/Vulkan 从 Surface 中 dequeueBuffer 取得空闲 buffer；SkiaPipeline::renderFrame() 遍历 RenderNode 生成 GPU 命令；swapBuffers() 调用 eglSwapBuffersWithDamageKHR，内部 queueBuffer 把 buffer 连同 acquire fence 放回 BufferQueue。',
+  points:[
+    'dequeueBuffer 从 BufferQueue 取 FREE 槽位（通常 3 个 buffer 轮转）；全被占用时会阻塞，Perfetto 中表现为 RenderThread 卡在 dequeueBuffer。',
+    'GPU 执行是异步的：CPU 提交命令后 buffer 就入队，附带的 acquire fence 在 GPU 真正画完时 signal。',
+    '脏区为空且 surface 不需要重绘时直接跳过本帧（SkippedFrameReason::NothingToDraw），不产生新 buffer。',
+    'Android 12 起 BufferQueue 的 consumer（BLASTBufferQueue）在应用进程内，queueBuffer 不再跨进程。'],
+  chain:['CanvasContext::draw()  // mDamageAccumulator.finish(&dirty)','CanvasContext::getFrame() → SkiaOpenGLPipeline::getFrame()','  → EGL → Surface::hook_dequeueBuffer → BufferQueueProducer::dequeueBuffer()','SkiaOpenGLPipeline::draw() → SkiaPipeline::renderFrame()','  → RenderNodeDrawable 遍历 → GrDirectContext flush / submit','SkiaOpenGLPipeline::swapBuffers() → EglManager::swapBuffers()','eglSwapBuffersWithDamageKHR → Surface::queueBuffer → BufferQueueProducer::queueBuffer()','frameAvailableListener->onFrameAvailable(item)'],
+  codes:[
+   {f:'CC', l:617, t:R`SkRect dirty;
+mDamageAccumulator.finish(&dirty);
+...
+    if (dirty.isEmpty() && Properties::skipEmptyFrames && !surfaceRequiresRedraw()) {
+        return SkippedFrameReason::NothingToDraw;
+    }
+...
+mCurrentFrameInfo->markIssueDrawCommandsStart();
+
+Frame frame = getFrame();
+
+SkRect windowDirty = computeDirtyRect(frame, &dirty);
+...
+    drawResult = mRenderPipeline->draw(
+            frame, windowDirty, dirty, mLightGeometry, &mLayerUpdateQueue, mContentDrawBounds,
+            mOpaque, mLightInfo, mRenderNodes, &(profiler()), mBufferParams, profilerLock());
+...
+bool didSwap = mRenderPipeline->swapBuffers(frame, drawResult, windowDirty, mCurrentFrameInfo,
+                                            &requireSwap);`},
+   {f:'SGL', l:116, t:R`IRenderPipeline::DrawResult SkiaOpenGLPipeline::draw(
+        const Frame& frame, const SkRect& screenDirty, const SkRect& dirty, ...) {
+    ...
+        surface = SkSurfaces::WrapBackendRenderTarget(mRenderThread.getGrContext(), backendRT,
+                                                      getSurfaceOrigin(), colorType,
+                                                      mSurfaceColorSpace, &props);
+    ...
+    renderFrame(*layerUpdateQueue, dirty, renderNodes, opaque, contentDrawBounds, surface,
+                preTransform);
+    ...`},
+   {f:'EGL', l:621, t:R`bool EglManager::swapBuffers(const Frame& frame, const SkRect& screenDirty) {
+    if (CC_UNLIKELY(Properties::waitForGpuCompletion)) {
+        ATRACE_NAME("Finishing GPU work");
+        fence();
+    }
+
+    EGLint rects[4];
+    frame.map(screenDirty, rects);
+    eglSwapBuffersWithDamageKHR(mEglDisplay, frame.mSurface, rects, screenDirty.isEmpty() ? 0 : 1);
+    ...`},
+   {f:'BQP', l:1200, t:R`// BufferQueueProducer::queueBuffer() 末尾
+{ // scope for the lock
+    std::unique_lock<std::mutex> lock(mCallbackMutex);
+    while (callbackTicket != mCurrentCallbackTicket) {
+        mCallbackCondition.wait(lock);
+    }
+
+    if (frameAvailableListener != nullptr) {
+        frameAvailableListener->onFrameAvailable(item);
+    } else if (frameReplacedListener != nullptr) {
+        frameReplacedListener->onFrameReplaced(item);
+    }
+    ...`}]},
+
+{ lane:'bq', short:'BLAST提交', title:'BLASTBufferQueue：acquire buffer 并作为 Transaction 提交', ipc:true,
+  packet:'Transaction{ setBuffer(buffer, acquireFence, releaseCallback) }', edge:'Binder', entry:'BLASTBufferQueue::onFrameAvailable()', output:'SF.setTransactionState()',
+  brief:'BLASTBufferQueue 是应用进程内的 consumer：onFrameAvailable() 中 acquireNextBufferLocked() 取出 buffer，用 Transaction::setBuffer() 把 buffer 作为 SurfaceControl 的属性，连同 acquire fence、release 回调和 FrameTimelineInfo 一起 apply() 给 SurfaceFlinger。',
+  points:[
+    'BLAST = Buffer as LayerState Transaction：buffer 与位置、裁剪等几何属性在同一个事务里原子生效，解决了旧架构中 buffer 与窗口几何不同步的问题。',
+    '已 acquire 数量达到 mMaxAcquiredBuffers + 2 时不再 acquire，帧在 shadow queue 中等待 release。',
+    'setFrameTimelineInfo() 把应用侧的 vsyncId 带给 SF，用于 FrameTimeline 卡顿归因。',
+    'apply(false, true) 为 oneway Binder，不阻塞 RenderThread。'],
+  chain:['BLASTBufferQueue::onFrameAvailable()','BLASTBufferQueue::acquireNextBufferLocked()','BufferItemConsumer::acquireBuffer()  // QUEUED → ACQUIRED','Transaction::setBuffer(mSurfaceControl, buffer, fence, frameNumber, releaseBufferCallback)','Transaction::setFrameTimelineInfo() / addTransactionCompletedCallback()','Transaction::setApplyToken(mApplyToken).apply(false, true)','ISurfaceComposer::setTransactionState()  // Binder → SF'],
+  codes:[
+   {f:'BBQ', l:556, t:R`status_t BLASTBufferQueue::acquireNextBufferLocked(
+        const std::optional<SurfaceComposerClient::Transaction*> transaction) {
+    ...
+    if (mNumAcquired >= (mMaxAcquiredBuffers + 2)) {
+        ...
+        return BufferQueue::NO_BUFFER_AVAILABLE;
+    }
+    ...
+    status_t status =
+            mBufferItemConsumer->acquireBuffer(&bufferItem, 0 /* expectedPresent */, false);
+    ...
+    auto releaseBufferCallback = makeReleaseBufferCallbackThunk();
+    sp<Fence> fence =
+            bufferItem.mFence ? sp<Fence>::make(bufferItem.mFence->dup()) : Fence::NO_FENCE;
+    ...
+    t->setBuffer(mSurfaceControl, buffer, fence, bufferItem.mFrameNumber, mProducerId,
+                 releaseBufferCallback, dequeueTime);
+    t->setDataspace(mSurfaceControl, static_cast<ui::Dataspace>(bufferItem.mDataSpace));
+    t->setHdrMetadata(mSurfaceControl, bufferItem.mHdrMetadata);
+    t->setSurfaceDamageRegion(mSurfaceControl, bufferItem.mSurfaceDamage);
+    t->addTransactionCompletedCallback(makeTransactionCallbackThunk(), nullptr);
+    ...`},
+   {f:'BBQ', l:700, t:R`    t->setFrameTimelineInfo(mPendingFrameTimelines.front().second);
+    ...
+mergePendingTransactions(t, bufferItem.mFrameNumber);
+if (applyTransaction) {
+    // All transactions on our apply token are one-way. See comment on mAppliedLastTransaction
+    status_t status = t->setApplyToken(mApplyToken).apply(false, true);
+    ...`},
+   {f:'SCC', l:1195, t:R`// SurfaceComposerClient::Transaction::apply()
+sp<IBinder> applyToken = mApplyToken ? mApplyToken : getDefaultApplyToken();
+
+sp<ISurfaceComposer> sf(ComposerService::getComposerService());
+TransactionState state = std::move(mState);
+status_t binderStatus = sf->setTransactionState(std::move(state), applyToken);`}]},
+
+{ lane:'sf', short:'接收事务', title:'SurfaceFlinger 接收事务并请求 VSYNC-sf',
+  packet:'QueuedTransactionState', edge:'scheduleFrame()', entry:'SurfaceFlinger::setTransactionState()', output:'事务进入无锁队列；SF 预约下一次 VSYNC-sf',
+  brief:'setTransactionState() 在 SF 的 Binder 线程执行，不直接修改图层状态，而是把事务放入 TransactionHandler 的无锁队列，置 eTransactionFlushNeeded，并通过 scheduleCommit() → Scheduler::scheduleFrame() 预约 SF 的下一次 VSYNC。',
+  points:[
+    '所有图层状态修改都被推迟到 SF 主线程 commit 时统一应用，保证同一帧内的原子性和顺序。',
+    'SF 与应用一样按需请求 VSYNC：没有事务、没有动画时 SF 主线程不会被唤醒。',
+    'eEarlyWakeupStart 等标记可让 SF 临时使用更早的 offset（如动画、窗口切换）。'],
+  chain:['SurfaceFlinger::setTransactionState()  // Binder 线程','mTransactionHandler.queueTransaction(std::move(state))','SurfaceFlinger::setTransactionFlags(eTransactionFlushNeeded, ...)','SurfaceFlinger::scheduleCommit()','Scheduler::scheduleFrame() → MessageQueue::scheduleFrame()','mVsync.registration->schedule({workDuration, readyDuration, lastVsync})'],
+  codes:[
+   {f:'SF', l:5497, t:R`{
+    // Transactions are added via a lockless queue and does not need to be added from the main
+    // thread.
+    ftl::FakeGuard guard(kMainThreadContext);
+    mTransactionHandler.queueTransaction(std::move(state));
+}
+...
+setTransactionFlags(eTransactionFlushNeeded, schedule, frameHint,
+                    std::move(transactionState.mEarlyWakeupInfos));`},
+   {f:'SF', l:2430, t:R`void SurfaceFlinger::scheduleCommit(FrameHint hint, Duration workDurationSlack) {
+    if (hint == FrameHint::kActive) {
+        mScheduler->resetAllIdleTimers();
+    }
+    mPowerAdvisor->notifyDisplayUpdateImminentAndCpuReset();
+    mScheduler->scheduleFrame(workDurationSlack);
+}`},
+   {f:'MQ', l:191, t:R`void MessageQueue::scheduleFrame(Duration workDurationSlack) {
+    SFTRACE_CALL();
+
+    std::lock_guard lock(mVsync.mutex);
+    const auto workDuration = Duration(mVsync.workDuration.get() - workDurationSlack);
+    mVsync.scheduledFrameTimeOpt =
+            mVsync.registration->schedule({.workDuration = workDuration.ns(),
+                                           .readyDuration = 0,
+                                           .lastVsync = mVsync.lastCallbackTime.ns()});
+}`}]},
+
+{ lane:'sch', short:'VSYNC-sf', title:'VSYNC-sf 到来：唤醒 SF 主线程 onFrameSignal()', vsync:'VSYNC-sf',
+  packet:'vsyncId + expectedVsyncTime', edge:'Looper 消息', entry:'MessageQueue::vsyncCallback()', output:'SF 主线程执行 commit() + composite()',
+  brief:'定时器线程触发 MessageQueue::vsyncCallback()，生成 vsyncId 并向 SF 主线程 Looper 投递消息；主线程 handleMessage() → Scheduler::onFrameSignal()，依次调用 compositor.commit() 和 compositor.composite()。',
+  points:[
+    'VSYNC-sf 与 VSYNC-app 来自同一个 VSyncPredictor，只是 workDuration 不同：应用先画，SF 稍后合成，两者在时间上形成流水线。',
+    'onFrameSignal() 是 SF 每一帧的总入口；commit() 返回 false（无变化）时跳过 composite，节省功耗。',
+    'FrameTargeter::beginFrame() 记录本帧期望显示时间，并检查上一帧 present fence 是否按时 signal。'],
+  chain:['VSyncDispatchTimerQueue::timerCallback()','MessageQueue::vsyncCallback()  // 生成 vsyncId','MessageQueue::Handler::dispatchFrame() → Looper::sendMessage()','MessageQueue::Handler::handleMessage()  // SF 主线程','Scheduler::onFrameSignal() → FrameTargeter::beginFrame()','compositor.commit()  →  compositor.composite()'],
+  codes:[
+   {f:'MQ', l:59, t:R`void MessageQueue::vsyncCallback(nsecs_t vsyncTime, nsecs_t targetWakeupTime, nsecs_t readyTime) {
+    SFTRACE_CALL();
+    // Trace VSYNC-sf
+    mVsync.value = (mVsync.value + 1) % 2;
+    ...
+    const auto vsyncId = VsyncId{mVsync.tokenManager->generateTokenForPredictions(
+            {targetWakeupTime, readyTime, vsyncTime})};
+
+    mHandler->dispatchFrame(vsyncId, expectedVsyncTime);
+}`},
+   {f:'MQ', l:32, t:R`void MessageQueue::Handler::dispatchFrame(VsyncId vsyncId, TimePoint expectedVsyncTime) {
+    if (!mFramePending.exchange(true)) {
+        mVsyncId = vsyncId;
+        mExpectedVsyncTime = expectedVsyncTime;
+        mQueue.mLooper->sendMessage(sp<MessageHandler>::fromExisting(this), Message());
+    }
+}
+...
+void MessageQueue::Handler::handleMessage(const Message&) {
+    mFramePending.store(false);
+    mQueue.onFrameSignal(mQueue.mCompositor, mVsyncId, mExpectedVsyncTime);
+}`},
+   {f:'Sch', l:416, t:R`void Scheduler::onFrameSignal(ICompositor& compositor, VsyncId vsyncId,
+                              TimePoint expectedVsyncTime) {
+    ...
+    pacesetterPtr->targeterPtr->beginFrame(beginFrameArgs, *pacesetterPtr->schedulePtr);
+    ...
+        if (!compositor.commit(pacesetterPtr->displayId, targets)) {
+            compositor.sendNotifyExpectedPresentHint(pacesetterPtr->displayId);
+            mSchedulerCallback.onCommitNotComposited();
+            return;
+        }
+    ...
+    const auto resultsPerDisplay = compositor.composite(pacesetterPtr->displayId, targeters);
+    ...`}]},
+
+{ lane:'sf', short:'commit/latch', title:'SF commit()：应用事务、latch buffer、更新图层快照',
+  packet:'LayerSnapshot（含新 buffer）', edge:'', entry:'SurfaceFlinger::commit()', output:'mustComposite = true，进入合成',
+  brief:'commit() 调用 updateLayerSnapshots()：TransactionHandler::flushTransactions() 取出“已就绪”的事务（buffer 的 acquire fence 已 signal、未被 barrier 阻塞），applyTransactionsLocked() 应用图层属性，Layer::latchBufferImpl() 锁定新 buffer，再由 LayerSnapshotBuilder 计算可见区域等快照。',
+  points:[
+    '未就绪的事务（如 GPU 还没画完）会留在队列里等下一个 VSYNC-sf，这就是“GPU 慢导致晚一帧显示”的直接原因（latch-unsignaled 策略可放宽）。',
+    'latch 之后新 buffer 成为该图层当前要显示的内容，旧 buffer 等本帧 present 后再释放。',
+    'commit 末尾 chooseRefreshRateForContent()：根据各图层投票选择 60/90/120Hz 等刷新率。',
+    'onCommit 类型的事务回调在这里就发送，onComplete 类型等到 present 之后。'],
+  chain:['SurfaceFlinger::commit()','SurfaceFlinger::updateLayerSnapshots()','TransactionHandler::collectTransactions() / flushTransactions()  // 过滤未就绪事务','SurfaceFlinger::applyTransactionsLocked()','Layer::latchBufferImpl()  // 新 buffer 生效','LayerSnapshotBuilder::update()  // 可见区域、几何、z 序','mTransactionCallbackInvoker.sendCallbacks(true /* onCommitOnly */)','Scheduler::chooseRefreshRateForContent()'],
+  codes:[
+   {f:'SF', l:2942, t:R`// Composite if transactions were committed, or if requested by HWC.
+bool mustComposite = mMustComposite.exchange(false);
+{
+    ...
+    const bool flushTransactions = clearTransactionFlags(eTransactionFlushNeeded);
+    bool transactionsAreEmpty = false;
+    mustComposite |= updateLayerSnapshots(vsyncId, pacesetterFrameTarget.frameBeginTime().ns(),
+                                          pacesetterFrameTarget.expectedPresentTime().ns(),
+                                          flushTransactions, transactionsAreEmpty);
+    ...
+    if (transactionsAreEmpty) {
+        // Invoke empty transaction callbacks early.
+        mTransactionCallbackInvoker.sendCallbacks(false /* onCommitOnly */);
+    } else {
+        // Invoke OnCommit callbacks.
+        mTransactionCallbackInvoker.sendCallbacks(true /* onCommitOnly */);
+    }
+}
+...
+    mScheduler->chooseRefreshRateForContent(&mLayerHierarchyBuilder.getHierarchy(),
+                                            updateAttachedChoreographer);
+...
+return mustComposite && CC_LIKELY(mBootStage != BootStage::BOOTLOADER);`},
+   {f:'SF', l:2664, t:R`// SurfaceFlinger::updateLayerSnapshots() 片段
+mTransactionHandler.collectTransactions();
+...
+mLayerLifecycleManager.addLayers(std::move(update.newLayers));
+update.transactions = mTransactionHandler.flushTransactions();
+...
+mustComposite |= applyTransactionsLocked(update.transactions);
+traverseLegacyLayers([&](Layer* layer) { layer->commitTransaction(); });
+const nsecs_t latchTime = systemTime();
+...
+    it->second->latchBufferImpl(unused, latchTime, expectedPresentTimeNs, bgColorOnly);`}]},
+
+{ lane:'sf', short:'composite', title:'SF composite()：CompositionEngine 选择合成策略并合成', ipc:true,
+  packet:'OutputLayer 列表 + 合成类型(DEVICE/CLIENT)', edge:'HAL (AIDL)', entry:'SurfaceFlinger::composite()', output:'提交给 HWC 的图层配置 / client target',
+  brief:'composite() 构建 CompositionRefreshArgs 并调用 CompositionEngine::present()。每个 Output（显示屏）依次 prepare → updateCompositionState → planComposition → writeCompositionState → prepareFrame（与 HWC validate 协商合成策略）→ finishFrame（需要时用 RenderEngine GPU 合成 CLIENT 图层）→ presentFrameAndReleaseLayers。',
+  points:[
+    'HWC 为每层决定合成类型：DEVICE（硬件 overlay 直接叠加，省电）或 CLIENT（交给 SF 用 RenderEngine/GPU 合成到 client target buffer）。',
+    '图层过多、圆角/模糊等特效、overlay 平面不足时会退回 CLIENT 合成，增加 GPU 负担与延迟。',
+    'canPredictCompositionStrategy() 成立时走 prepareFrameAsync()，让 GPU 合成与 HWC validate 并行，缩短 SF 帧耗时。',
+    'composeSurfaces() 中 dequeue client target、renderEngine.drawLayers()，再由 mRenderSurface->queueBuffer() 交给 HWC。'],
+  chain:['SurfaceFlinger::composite()  // 构建 CompositionRefreshArgs','CompositionEngine::present() → preComposition()','Output::prepare()  // 重建可见的 OutputLayer','Output::present(): updateCompositionState / planComposition / writeCompositionState','Output::prepareFrame() → Display::chooseCompositionStrategy()','  → HWComposer::getDeviceCompositionChanges()  // validate','Output::finishFrame() → composeSurfaces()  // CLIENT 图层 GPU 合成','Output::presentFrameAndReleaseLayers()'],
+  codes:[
+   {f:'CE', l:130, t:R`void CompositionEngine::present(CompositionRefreshArgs& args) {
+    SFTRACE_CALL();
+    ALOGV(__FUNCTION__);
+
+    preComposition(args);
+
+    {
+        LayerFESet latchedLayers;
+
+        for (const auto& output : args.outputs) {
+            output->prepare(args, latchedLayers);
+        }
+    }
+
+    offloadOutputs(args.outputs);
+
+    ui::DisplayVector<ftl::Future<std::monostate>> presentFutures;
+    for (const auto& output : args.outputs) {
+        presentFutures.push_back(output->present(args));
+    }
+    ...
+    postComposition(args);
+}`},
+   {f:'Out', l:474, t:R`// Output::present()
+updateColorProfile(refreshArgs);
+updateCompositionState(refreshArgs);
+planComposition();
+writeCompositionState(refreshArgs);
+setColorTransform(refreshArgs);
+beginFrame();
+...
+GpuCompositionResult result;
+const bool predictCompositionStrategy = canPredictCompositionStrategy(refreshArgs);
+if (predictCompositionStrategy) {
+    result = prepareFrameAsync();
+} else {
+    prepareFrame();
+}
+
+devOptRepaintFlash(refreshArgs);
+finishFrame(std::move(result));
+...
+    presentFrameAndReleaseLayers(flushEvenWhenDisabled);`},
+   {f:'Disp', l:263, t:R`// Display::chooseCompositionStrategy()
+// Get any composition changes requested by the HWC device, and apply them.
+auto& hwc = getCompositionEngine().getHwComposer();
+const bool requiresClientComposition = anyLayersRequireClientComposition();
+...
+if (status_t result = hwc.getDeviceCompositionChanges(*halDisplayId, requiresClientComposition,
+                                                      getState().earliestPresentTime,
+                                                      getState().expectedPresentTime,
+                                                      getState().frameInterval, outChanges);
+    result != NO_ERROR) { ... }`},
+   {f:'Out', l:1295, t:R`void Output::finishFrame(GpuCompositionResult&& result) {
+    ...
+        // Repaint the framebuffer (if needed), getting the optional fence for when
+        // the composition completes.
+        optReadyFence = composeSurfaces(Region::INVALID_REGION, buffer, bufferFence);
+    ...
+    // swap buffers (presentation)
+    mRenderSurface->queueBuffer(std::move(*optReadyFence), getHdrSdrRatio(buffer));
+}`}]},
+
+{ lane:'hw', short:'HWC present', title:'HWC present：提交给显示控制器，拿回 present / release fence',
+  packet:'present fence + 各图层 release fence', edge:'', entry:'Display::presentFrame()', output:'DPU 持有本帧配置，等待下一个 HW VSYNC',
+  brief:'Output::presentFrameAndReleaseLayers() → Display::presentFrame() → HWComposer::presentAndGetReleaseFences() → HWC2::Display::present() → Composer HAL presentDisplay()。显示控制器（DPU）拿到图层配置后在下一个硬件 VSYNC 切换；SF 得到 present fence 与每个图层的 release fence。',
+  points:[
+    'present fence：本帧真正开始在屏幕上显示时 signal，FrameTimeline 用它判断实际显示时间与是否掉帧。',
+    'release fence：显示硬件不再读取某个旧 buffer 时 signal，应用之后才能安全复写该 buffer。',
+    'earliestPresentTime 存在时 SF 会 sleep_until，避免过早提交导致提前一帧显示。',
+    'presentFrameAndReleaseLayers() 把 release fence 设置到各 LayerFE，后续随事务回调交还给应用。'],
+  chain:['Output::presentFrameAndReleaseLayers()','Display::presentFrame()','HWComposer::presentAndGetReleaseFences()','HWC2::Display::present() → mComposer.presentDisplay()  // Composer HAL','hwcDisplay->getReleaseFences(&releaseFences)','layer->getLayerFE().setReleaseFence(releaseFence)'],
+  codes:[
+   {f:'Disp', l:416, t:R`compositionengine::Output::FrameFences Display::presentFrame() {
+    auto fences = impl::Output::presentFrame();
+    ...
+    auto& hwc = getCompositionEngine().getHwComposer();
+    ...
+    hwc.presentAndGetReleaseFences(*halDisplayIdOpt, getState().earliestPresentTime);
+    ...
+    fences.presentFence = hwc.getPresentFence(*halDisplayIdOpt);
+
+    for (const auto* layer : getOutputLayersOrderedByZ()) {
+        auto hwcLayer = layer->getHwcLayer();
+        if (!hwcLayer) {
+            continue;
+        }
+        fences.layerFences.emplace(hwcLayer, hwc.getLayerReleaseFence(*halDisplayIdOpt, hwcLayer));
+    }
+    ...`},
+   {f:'HWC', l:656, t:R`status_t HWComposer::presentAndGetReleaseFences(
+        HalDisplayId displayId,
+        std::optional<std::chrono::steady_clock::time_point> earliestPresentTime) {
+    ...
+    if (earliestPresentTime) {
+        SFTRACE_NAME("wait for earliest present time");
+        std::this_thread::sleep_until(*earliestPresentTime);
+    }
+
+    auto error = hwcDisplay->present(&displayData.lastPresentFence);
+    RETURN_IF_HWC_ERROR_FOR("present", error, displayId, UNKNOWN_ERROR);
+
+    std::unordered_map<HWC2::Layer*, sp<Fence>> releaseFences;
+    error = hwcDisplay->getReleaseFences(&releaseFences);
+    ...
+    displayData.releaseFences = std::move(releaseFences);
+    return NO_ERROR;
+}`}]},
+
+{ lane:'hw', short:'扫描显示', title:'HW VSYNC：面板扫描显示新帧，present fence signal', vsync:'HW VSYNC', ipc:true,
+  packet:'像素 → 面板', edge:'Binder 回调', entry:'SurfaceFlinger::onComposerHalVsync()', output:'画面可见；VSyncPredictor 校准；present 回调',
+  brief:'DPU 在下一个硬件 VSYNC 切换到新帧并逐行扫描到面板，present fence 随之 signal。SF 在 composite() 末尾 onCompositionPresented() 中记录 present fence、发送事务完成回调；需要校准时 HWC 上报的硬件 VSYNC 通过 addResyncSample() 修正 VSyncPredictor 模型。',
+  points:[
+    '硬件 VSYNC 只在需要重新校准（resync）时打开，平时由软件模型预测，以省电。',
+    'Scheduler::addPresentFence() 也会用 present fence 时间校验模型误差。',
+    'FrameTimeline 比较 present 时间与应用 / SF 的预期时间，区分 App Deadline Missed、SF 掉帧、Buffer Stuffing 等卡顿类型。',
+    '从应用收到 VSYNC-app 到画面可见，典型需要 2～3 个 VSYNC 周期。'],
+  chain:['DPU 在 HW VSYNC 切换 framebuffer / overlay，面板扫描','present fence signal','SurfaceFlinger::onComposerHalVsync() → Scheduler::addResyncSample()  // 校准模型','SurfaceFlinger::onCompositionPresented()','mTransactionCallbackInvoker.addPresentFence(presentFence)','Layer::onCompositionPresented()  // 帧统计','mScheduler->addPresentFence(id, presentFence)'],
+  codes:[
+   {f:'SF', l:2452, t:R`void SurfaceFlinger::onComposerHalVsync(hal::HWDisplayId hwcDisplayId, int64_t timestamp,
+                                        std::optional<hal::VsyncPeriodNanos> vsyncPeriod) {
+    ...
+    Mutex::Autolock lock(mStateLock);
+    if (const auto displayIdOpt = getHwComposer().onVsync(hwcDisplayId, timestamp)) {
+        if (mScheduler->addResyncSample(*displayIdOpt, timestamp, vsyncPeriod)) {
+            // period flushed
+            mScheduler->modulateVsync(displayIdOpt, &VsyncModulator::onRefreshRateChangeCompleted);
+        }
+    }
+}`},
+   {f:'SF', l:3560, t:R`void SurfaceFlinger::onCompositionPresented(PhysicalDisplayId pacesetterId,
+                                            const scheduler::FrameTargeters& frameTargeters,
+                                            nsecs_t presentStartTime) {
+    ...
+    for (const auto& [id, targeter] : frameTargeters) {
+        auto presentFence = getHwComposer().getPresentFence(id);
+
+        if (id == pacesetterId) {
+            mTransactionCallbackInvoker.addPresentFence(presentFence);
+        }
+        ...
+    }
+    ...
+    mTransactionCallbackInvoker.sendCallbacks(false /* onCommitOnly */);
+    ...
+    for (auto&& [id, presentFence] : presentFences) {
+        mScheduler->addPresentFence(id, std::move(presentFence));
+    }`}]},
+
+{ lane:'bq', short:'释放buffer', title:'释放旧 buffer：release callback 回到应用，槽位重新 FREE',
+  packet:'ReleaseCallbackId + release fence', edge:'', entry:'TransactionCompletedListener::onTransactionCompleted()', output:'BufferQueue 槽位 FREE，可被下一帧 dequeue',
+  brief:'新 buffer 被显示后，上一帧的 buffer 不再需要。SF 在 onCompositionPresented() 中 prepareReleaseCallbacks() 把 release fence 放入事务回调，经 Binder 回到应用的 TransactionCompletedListener，调用 BLASTBufferQueue::releaseBufferCallback() → BufferItemConsumer::releaseBuffer()，槽位回到 FREE。',
+  points:[
+    'release 时附带 release fence：应用 dequeue 到该 buffer 后，GPU 写入前仍需等待 fence signal。',
+    '事务完成回调与 release 回调合并在一次 IPC 中，减少跨进程开销。',
+    '若 SF 合成慢迟迟不 release，应用 3 个 buffer 都被占用，RenderThread 就会阻塞在 dequeueBuffer —— 背压由此传回应用。',
+    'transactionCallback 还会带回 latchTime、presentFence 等，用于 FrameMetrics / JankStats。'],
+  chain:['SurfaceFlinger::onCompositionPresented() → Layer::prepareReleaseCallbacks(releaseFence)','TransactionCallbackInvoker::sendCallbacks()  // Binder → App','TransactionCompletedListener::onTransactionCompleted()','BLASTBufferQueue::releaseBufferCallback() → releaseBufferCallbackLocked()','BLASTBufferQueue::releaseBuffer()  // mNumAcquired--','BufferItemConsumer::releaseBuffer(item, releaseFence)  // 槽位 → FREE','下一帧 dequeueBuffer 复用该槽位'],
+  codes:[
+   {f:'Layer', l:794, t:R`void Layer::prepareReleaseCallbacks(ftl::Future<FenceResult> futureFenceResult,
+                                    ui::LayerStack layerStack) {
+    sp<CallbackHandle> ch = findCallbackHandle();
+
+    if (ch != nullptr) {
+        ch->previousReleaseCallbackId = mPreviousReleaseCallbackId;
+        ch->previousReleaseFences.emplace_back(std::move(futureFenceResult));
+        ch->name = mName;
+    } else { ... }
+    ...`},
+   {f:'SCC', l:560, t:R`// TransactionCompletedListener::onTransactionCompleted() 片段
+// callback and a release buffer callback happening at the same time to avoid an
+// additional ipc call from the server.
+if (surfaceStats.previousReleaseCallbackId != ReleaseCallbackId::INVALID_ID) {
+    ReleaseBufferCallback callback;
+    {
+        std::scoped_lock<std::mutex> lock(mMutex);
+        callback = popReleaseBufferCallbackLocked(
+                surfaceStats.previousReleaseCallbackId);
+    }
+    if (callback) {
+        callback(surfaceStats.previousReleaseCallbackId,
+                 surfaceStats.previousReleaseFence
+                         ? surfaceStats.previousReleaseFence
+                         : Fence::NO_FENCE,
+                 surfaceStats.currentMaxAcquiredBufferCount);
+    }`},
+   {f:'BBQ', l:529, t:R`void BLASTBufferQueue::releaseBuffer(const ReleaseCallbackId& callbackId,
+                                     const sp<Fence>& releaseFence) {
+    auto it = mSubmitted.find(callbackId);
+    if (it == mSubmitted.end()) {
+        return;
+    }
+    mNumAcquired--;
+    BBQ_TRACE("frame=%" PRIu64, callbackId.framenumber);
+    BQA_LOGV("released %s", callbackId.to_string().c_str());
+    mBufferItemConsumer->releaseBuffer(it->second, releaseFence);
+    mSubmitted.erase(it);
+    ...`}]},
+];
+
+// ---------- 工具函数 ----------
+const N = STAGES.length;
+const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const KW = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:[^"\\\n]|\\.)*")|\b(public|private|protected|final|static|void|boolean|int|long|float|if|else|for|while|do|return|new|try|finally|synchronized|switch|case|break|const|auto|bool|class|struct|nullptr|null|true|false|this|status_t|override)\b|\b(\d+)\b/g;
+function highlight(src) {
+  let out = '', last = 0, m;
+  KW.lastIndex = 0;
+  while ((m = KW.exec(src))) {
+    out += esc(src.slice(last, m.index));
+    const cls = m[1] ? 'c' : m[2] ? 's' : m[3] ? 'k' : 'n';
+    out += '<span class="' + cls + '">' + esc(m[0]) + '</span>';
+    last = KW.lastIndex;
+  }
+  return out + esc(src.slice(last));
+}
+const ghLink = (f, l) => GH + P[f] + '#L' + l;
+const SVGNS = 'http://www.w3.org/2000/svg';
+function el(tag, attrs, parent, text) {
+  const e = document.createElementNS(SVGNS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+// ---------- SVG 泳道图 ----------
+const svg = document.getElementById('stage');
+const X0 = 205, X1 = 1465, NW = 68, NH = 34;
+const STEP = (X1 - X0) / (N - 1);
+const nodeX = i => X0 + i * STEP;
+const nodeY = i => LANES[STAGES[i].lane].y;
+
+const defs = el('defs', {}, svg);
+const mk = el('marker', { id: 'arr', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' }, defs);
+el('path', { d: 'M0,0 L10,5 L0,10 z', fill: '#6b7891' }, mk);
+const flt = el('filter', { id: 'glow', x: '-50%', y: '-50%', width: '200%', height: '200%' }, defs);
+el('feGaussianBlur', { stdDeviation: 3.5, result: 'b' }, flt);
+const fm = el('feMerge', {}, flt); el('feMergeNode', { in: 'b' }, fm); el('feMergeNode', { in: 'SourceGraphic' }, fm);
+
+// 进程背景带
+PROCS.forEach(p => {
+  el('rect', { x: 8, y: p.y1, width: 1484, height: p.y2 - p.y1, rx: 8, fill: p.color, stroke: '#2b3650' }, svg);
+  el('text', { x: 18, y: p.y1 + 15, fill: '#8d9ab3', 'font-size': 11, 'font-weight': 600 }, svg, p.name);
+});
+// 泳道
+for (const k in LANES) {
+  const ln = LANES[k];
+  el('line', { x1: 150, x2: 1490, y1: ln.y, y2: ln.y, stroke: ln.color, 'stroke-opacity': .22, 'stroke-dasharray': '2 4' }, svg);
+  el('text', { x: 20, y: ln.y + 4, fill: ln.color, 'font-size': 12.5, 'font-weight': 600 }, svg, ln.name);
+}
+// VSYNC 行与标记
+el('text', { x: 20, y: 34, fill: 'var(--vs)', 'font-size': 12.5, 'font-weight': 600 }, svg, 'VSYNC 信号');
+el('text', { x: 1488, y: 548, fill: '#6b7891', 'font-size': 11, 'text-anchor': 'end' }, svg, '时间 →（教学示意）');
+const vsMarks = [];
+STAGES.forEach((s, i) => {
+  if (!s.vsync) return;
+  const g = el('g', { opacity: .45 }, svg);
+  el('line', { x1: nodeX(i), x2: nodeX(i), y1: 42, y2: 515, stroke: 'var(--vs)', 'stroke-dasharray': '4 4' }, g);
+  el('rect', { x: nodeX(i) - 38, y: 22, width: 76, height: 18, rx: 9, fill: '#3a1d27', stroke: 'var(--vs)' }, g);
+  el('text', { x: nodeX(i), y: 35, fill: '#ffb3bf', 'font-size': 11, 'text-anchor': 'middle', 'font-weight': 600 }, g, s.vsync);
+  vsMarks.push({ i, g });
+});
+
+// 连线
+function edgePath(i) {
+  const ax = nodeX(i), ay = nodeY(i), bx = nodeX(i + 1), by = nodeY(i + 1);
+  if (ay === by) return `M${ax + NW / 2},${ay} H${bx - NW / 2}`;
+  const sy = by > ay ? ay + NH / 2 : ay - NH / 2;
+  return `M${ax},${sy} V${by} H${bx - NW / 2}`;
+}
+const edges = [];
+for (let i = 0; i < N - 1; i++) {
+  const s = STAGES[i];
+  const p = el('path', { d: edgePath(i), fill: 'none', stroke: '#4a5878', 'stroke-width': 1.6, 'marker-end': 'url(#arr)', 'stroke-dasharray': s.ipc ? '5 4' : 'none' }, svg);
+  edges.push(p);
+  if (nodeY(i) !== nodeY(i + 1) && s.edge) {
+    const my = (nodeY(i) + nodeY(i + 1)) / 2;
+    const t = el('text', { x: nodeX(i) + 5, y: my + 4, fill: s.ipc ? '#ffcf8a' : '#8d9ab3', 'font-size': 10 }, svg, s.edge);
+  }
+}
+// 下一帧回环提示
+el('text', { x: nodeX(N - 1), y: nodeY(N - 1) + 34, fill: '#8d9ab3', 'font-size': 10.5, 'text-anchor': 'middle' }, svg, '↺ 槽位供下一帧复用');
+
+// 节点
+const nodes = STAGES.map((s, i) => {
+  const g = el('g', { class: 'node', tabindex: 0, role: 'button', 'aria-label': `第 ${i} 步：${s.title}`, style: 'cursor:pointer' }, svg);
+  const x = nodeX(i), y = nodeY(i), c = LANES[s.lane].color;
+  const r = el('rect', { x: x - NW / 2, y: y - NH / 2, width: NW, height: NH, rx: 7, fill: '#1d2639', stroke: c, 'stroke-width': 1.4 }, g);
+  el('text', { x, y: y + 4, fill: '#dfe6f3', 'font-size': 11, 'text-anchor': 'middle' }, g, s.short);
+  const nb = el('circle', { cx: x - NW / 2 + 1, cy: y - NH / 2 + 1, r: 8, fill: c }, g);
+  el('text', { x: x - NW / 2 + 1, y: y - NH / 2 + 4.5, fill: '#0f1420', 'font-size': 9.5, 'font-weight': 700, 'text-anchor': 'middle' }, g, i);
+  g.addEventListener('click', () => jump(i));
+  g.addEventListener('keydown', e => { if (e.key === 'Enter') jump(i); });
+  return { g, r, c };
+});
+const packet = el('circle', { r: 7, fill: '#fff', filter: 'url(#glow)' }, svg);
+
+// ---------- 状态面板 ----------
+const rowCb = document.getElementById('rowCb'), rowView = document.getElementById('rowView'), rowBuf = document.getElementById('rowBuf');
+const mkChips = (row, items) => items.map(t => { const c = document.createElement('span'); c.className = 'chip'; c.textContent = t; row.appendChild(c); return c; });
+const cbChips = mkChips(rowCb, CB_ITEMS), viewChips = mkChips(rowView, VIEW_ITEMS), bufChips = mkChips(rowBuf, BUF_ITEMS);
+
+function cbState(i, f) {            // 返回每个 callback 的状态
+  const st = CB_ITEMS.map(() => '');
+  if (i <= 3) { st[3] = 'q'; return st; }                 // TRAVERSAL 已入队等待 VSYNC
+  let act;
+  if (i === 4) act = Math.min(3, Math.floor(f / 0.72 * 4));
+  else if (i <= 8) act = 3;
+  else if (i === 9) act = 4;
+  else act = 5;
+  for (let k = 0; k < 5; k++) st[k] = k < act ? 'done' : k === act ? 'act' : '';
+  return st;
+}
+function viewState(i) {
+  const act = i < 5 ? -1 : i - 5;
+  return VIEW_ITEMS.map((_, k) => act < 0 ? '' : k < act ? 'done' : k === act ? 'act' : '');
+}
+function bufIndex(i, f) {
+  if (i < 9) return 0;
+  if (i === 9) return f < 0.55 ? 1 : 2;
+  if (i === 10) return f < 0.45 ? 3 : 4;
+  if (i <= 12) return 4;
+  if (i === 13) return 5;
+  if (i <= 16) return 6;
+  return 7;
+}
+const setChips = (chips, st) => chips.forEach((c, k) => c.className = 'chip' + (st[k] ? ' ' + st[k] : ''));
+
+// ---------- 信息面板 ----------
+const $ = id => document.getElementById(id);
+let shownStage = -1, shownCur = -2;
+function showInfo(i, f) {
+  const s = STAGES[i], ln = LANES[s.lane];
+  if (shownStage !== i) {
+    shownStage = i; shownCur = -2;
+    $('infoNum').textContent = i;
+    $('infoLane').textContent = ln.proc + ' · ' + ln.name;
+    $('infoLane').style.background = ln.color;
+    $('infoTitle').textContent = s.title;
+    $('infoBrief').textContent = s.brief;
+    $('infoPacket').textContent = s.packet;
+    $('infoMore').href = '#stage-' + i;
+    const ul = $('infoChain'); ul.innerHTML = '';
+    s.chain.forEach(c => { const li = document.createElement('li'); li.textContent = c; ul.appendChild(li); });
+  }
+  const lis = $('infoChain').children;
+  const cur = f >= DWELL ? lis.length : Math.min(lis.length - 1, Math.floor(f / DWELL * lis.length));
+  if (cur !== shownCur) {
+    shownCur = cur;
+    for (let k = 0; k < lis.length; k++) lis[k].className = k < cur ? 'on' : k === cur ? 'cur' : '';
+  }
+}
+
+// ---------- 动画循环 ----------
+const STAGE_MS = 2600, DWELL = 0.72;
+let t = 0, playing = true, speed = 1, lastTs = null;
+const scrub = $('scrub'), btnPlay = $('btnPlay');
+
+function render() {
+  const i = Math.min(N - 1, Math.floor(t)), f = t - i;
+  nodes.forEach((n, k) => {
+    n.r.setAttribute('fill', k === i ? '#24406a' : k < i ? '#1a2a24' : '#1d2639');
+    n.r.setAttribute('stroke-width', k === i ? 3 : 1.4);
+    n.r.setAttribute('filter', k === i ? 'url(#glow)' : '');
+  });
+  edges.forEach((e, k) => e.setAttribute('stroke', k < i || (k === i && f > DWELL) ? '#8fb8ff' : '#4a5878'));
+  vsMarks.forEach(v => v.g.setAttribute('opacity', v.i === i ? (0.6 + 0.4 * Math.abs(Math.sin(f * Math.PI * 3))) : 0.35));
+  // 数据包位置
+  let px = nodeX(i), py = nodeY(i), op = 1;
+  if (f > DWELL) {
+    const p = (f - DWELL) / (1 - DWELL);
+    if (i < N - 1) {
+      const e = edges[i], L = e.getTotalLength(), pt = e.getPointAtLength(L * p);
+      px = pt.x; py = pt.y;
+    } else op = 1 - p;   // 最后一步淡出，回到下一帧
+  }
+  packet.setAttribute('cx', px); packet.setAttribute('cy', py); packet.setAttribute('opacity', op);
+  packet.setAttribute('fill', LANES[STAGES[i].lane].color.startsWith('var') ? getComputedStyle(document.documentElement).getPropertyValue(LANES[STAGES[i].lane].color.slice(4, -1)) : '#fff');
+  setChips(cbChips, cbState(i, f));
+  setChips(viewChips, viewState(i));
+  const b = bufIndex(i, f);
+  setChips(bufChips, BUF_ITEMS.map((_, k) => k === b ? 'act' : ''));
+  showInfo(i, f);
+  scrub.value = Math.round(t / N * 1000);
+}
+function tick(ts) {
+  if (lastTs != null && playing) {
+    t += (ts - lastTs) / STAGE_MS * speed;
+    if (t >= N) t = 0;
+  }
+  lastTs = ts;
+  render();
+  requestAnimationFrame(tick);
+}
+function setPlaying(p) { playing = p; btnPlay.textContent = p ? '⏸ 暂停' : '▶ 播放'; }
+function jump(i) { t = Math.max(0, Math.min(N - 1, i)); setPlaying(false); render(); }
+btnPlay.onclick = () => setPlaying(!playing);
+$('btnPrev').onclick = () => jump(Math.ceil(t) - 1 < 0 ? N - 1 : (t % 1 ? Math.floor(t) : t - 1));
+$('btnNext').onclick = () => jump(Math.floor(t) + 1 >= N ? 0 : Math.floor(t) + 1);
+$('btnRestart').onclick = () => { t = 0; setPlaying(true); };
+$('speed').onchange = e => speed = +e.target.value;
+scrub.oninput = () => { t = Math.min(N - 0.001, scrub.value / 1000 * N); setPlaying(false); render(); };
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
+  if (e.code === 'Space') { e.preventDefault(); setPlaying(!playing); }
+  else if (e.key === 'ArrowRight') $('btnNext').click();
+  else if (e.key === 'ArrowLeft') $('btnPrev').click();
+});
+
+// ---------- 总览表与详细介绍 ----------
+const tbody = document.querySelector('#overview tbody');
+const details = $('details');
+STAGES.forEach((s, i) => {
+  const ln = LANES[s.lane];
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td>${i}</td><td><a href="#stage-${i}">${esc(s.title)}</a></td><td><span class="tag" style="background:${ln.color}">${esc(ln.name)}</span><span class="note">${esc(ln.proc)}</span></td><td><code>${esc(s.entry)}</code></td><td>${esc(s.output)}</td>`;
+  tbody.appendChild(tr);
+
+  const d = document.createElement('div');
+  d.className = 'card detail'; d.id = 'stage-' + i;
+  const codes = s.codes.map(c => `<div class="code"><div class="fh"><code>${P[c.f]}:${c.l}</code><span><a href="${ghLink(c.f, c.l)}" target="_blank" rel="noopener">GitHub 源码 ↗</a> · <a href="../${P[c.f]}">本地文件</a></span></div><pre>${highlight(c.t)}</pre></div>`).join('');
+  d.innerHTML = `<a class="toplink" href="#top">↑ 回到动画</a>
+    <h3><span class="num">${i}</span>${esc(s.title)}</h3>
+    <div><span class="tag" style="background:${ln.color}">${esc(ln.proc)} · ${esc(ln.name)}</span>${s.vsync ? `<span class="tag" style="background:var(--vs)">${s.vsync}</span>` : ''}${s.ipc ? '<span class="tag" style="background:#ffcf8a">出口跨进程 / 跨硬件边界</span>' : ''}</div>
+    <p><b>功能介绍：</b>${esc(s.brief)}</p>
+    <ul>${s.points.map(p => `<li>${esc(p)}</li>`).join('')}</ul>
+    <div class="note">调用链</div>
+    <div class="chain">${s.chain.map((c, k) => (k ? '→ ' : '') + esc(c)).join('\n')}</div>
+    <div class="note" style="margin-top:10px">主要代码</div>${codes}`;
+  details.appendChild(d);
+  d.querySelector('h3').addEventListener('click', () => { jump(i); $('top').scrollIntoView({ behavior: 'smooth' }); });
+});
+
+requestAnimationFrame(tick);
+</script></article>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="ftr">
+  <span></span><span class="dot">·</span>
+  <span>由 docs/wiki_site/build_models.py 从 docs/Model 转换，样式复用 wiki（src/app.css）</span>
+</footer>
+<script>
+(function(){
+  var root=document.documentElement, btn=document.getElementById('theme-toggle');
+  function apply(){
+    var light=root.dataset.theme==='light';
+    if(btn){btn.setAttribute('aria-pressed',String(light));
+      var lab=btn.querySelector('.tt-label'); if(lab) lab.textContent=light?'暗色':'亮色';}
+  }
+  function toggle(){
+    root.dataset.theme=root.dataset.theme==='light'?'dark':'light';
+    try{localStorage.setItem('st-theme',root.dataset.theme);}catch(e){}
+    apply();
+  }
+  if(btn) btn.addEventListener('click',toggle);
+  document.addEventListener('keydown',function(e){
+    if(e.key!=='t'&&e.key!=='T') return;
+    if(e.metaKey||e.ctrlKey||e.altKey) return;
+    var tag=((e.target&&e.target.tagName)||'').toLowerCase();
+    if(tag==='input'||tag==='textarea'||tag==='select') return;
+    e.preventDefault(); toggle();
+  });
+  apply();
+})();
+</script>
+<script>
+(function(){
+  var links=[].slice.call(document.querySelectorAll('#toc a'));
+  var heads=links.map(function(a){var id=a.getAttribute('href').slice(1);return document.getElementById(id);}).filter(Boolean);
+  if(!('IntersectionObserver' in window)||!heads.length) return;
+  // 正文在 .view 这个内部滚动区里，不是窗口滚动：观察器要挂到滚动容器上
+  var scroller=document.querySelector('.view.is-on')||null;
+  var io=new IntersectionObserver(function(es){
+    es.forEach(function(e){ if(e.isIntersecting){
+      links.forEach(function(a){a.classList.toggle('active',a.getAttribute('href')==='#'+e.target.id);});
+    }});
+  },{root:scroller, rootMargin:'-6% 0px -78% 0px'});
+  heads.forEach(function(h){io.observe(h);});
+  // 点击目录：立即高亮该项（平滑滚到对应章节，滚动容器是 .view）
+  links.forEach(function(a){
+    a.addEventListener('click',function(e){
+      var id=a.getAttribute('href').slice(1); var el=document.getElementById(id);
+      if(!el) return;
+      e.preventDefault();
+      links.forEach(function(x){x.classList.toggle('active',x===a);});
+      (scroller||window).scrollTo({top: el.offsetTop - 12, behavior:'smooth'});
+      history.replaceState(null,'','#'+id);
+    });
+  });
+})();
+</script>
+
+</body>
+</html>

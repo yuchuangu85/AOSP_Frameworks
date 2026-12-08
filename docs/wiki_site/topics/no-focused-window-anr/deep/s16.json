@@ -1,0 +1,50 @@
+{
+ "title": "转给 AMS：ActivityRecord.inputDispatchingTimedOut",
+ "tldr": "非转责分支调 inputDispatchingTimedOut（INVALID_PID），归因到该 ActivityRecord 的进程。",
+ "why": "到这里才真正进入「应用不响应」的通用流程。注意 AMS 侧还有调试器、instrumentation 等前置判断——所以「WMS 报了」与「弹窗/杀进程」之间仍有多层条件。",
+ "concepts": [
+  {
+   "term": "INVALID_PID",
+   "text": "窗口 pid 入参占位，普通路径允许按 ActivityRecord 自带进程归因。"
+  },
+  {
+   "term": "AnrHelper",
+   "text": "AMS 里排队处理 ANR 的入口。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "public boolean inputDispatchingTimedOut(TimeoutRecord timeoutRecord, int windowPid) {",
+   "ref": "base/services/core/java/com/android/server/wm/ActivityRecord.java:6819",
+   "what": "WMS 到 AMS 的交接点。"
+  },
+  {
+   "call": "if (proc != null) {",
+   "ref": "base/services/core/java/com/android/server/am/ActivityManagerService.java:19338",
+   "what": "AMS 侧仍有调试器/instrumentation 等前置判断。"
+  },
+  {
+   "call": "final ProcessRecord proc;",
+   "ref": "base/services/core/java/com/android/server/am/ActivityManagerService.java:18470",
+   "what": "恢复路径同样按进程处理（inputDispatchingResumed）。"
+  }
+ ],
+ "state": [
+  {
+   "field": "ANR 处理状态",
+   "before": "仅原生超时",
+   "after": "进入 AMS 处理",
+   "note": "是否弹窗/杀进程由 AMS 决定。"
+  }
+ ],
+ "threads": "WMS 主线程 → AMS。",
+ "pitfalls": [
+  "以为一定弹对话框。",
+  "以为一定杀进程。"
+ ],
+ "debug": [
+  "看 AMS 日志里 AnrHelper 的后续处理。"
+ ],
+ "next": "等待被消掉的情况有哪些？见第 17 步。",
+ "step": "s16"
+}

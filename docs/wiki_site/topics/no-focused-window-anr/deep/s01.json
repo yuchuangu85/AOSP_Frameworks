@@ -1,0 +1,56 @@
+{
+ "title": "焦点应用先行：WMS 发布 InputApplicationHandle",
+ "tldr": "焦点应用变了，WMS 把应用的 InputApplicationHandle 经 IMS 与 JNI 交给 InputDispatcher，只发布应用，不给窗口焦点。",
+ "why": "这条路径解释了本页所有现象的起点：系统很早就知道「用户正在用哪个应用」，但「哪个窗口能收键」是另一套机制。两条路不同步，就产生了「有焦点应用、没有焦点窗口」的窗口期——而这一路 ANR 恰好只认这个窗口期。",
+ "concepts": [
+  {
+   "term": "InputApplicationHandle",
+   "text": "应用级输入句柄，携带 applicationToken 与配置的 dispatchingTimeout。"
+  },
+  {
+   "term": "焦点应用",
+   "text": "WMS 视角的「当前 Activity」，不等于可接收输入焦点的窗口。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "boolean setFocusedApp(ActivityRecord newFocus)",
+   "ref": "base/services/core/java/com/android/server/wm/DisplayContent.java:4501",
+   "what": "焦点 ActivityRecord 变化后，通知 InputMonitor。"
+  },
+  {
+   "call": "void setFocusedAppLw(ActivityRecord newApp)",
+   "ref": "base/services/core/java/com/android/server/wm/InputMonitor.java:530",
+   "what": "取出该 ActivityRecord 的 InputApplicationHandle，交给 InputManagerService。"
+  },
+  {
+   "call": "setFocusedApplication(displayId, application)",
+   "ref": "base/services/core/java/com/android/server/input/InputManagerService.java:1418",
+   "what": "Java 转发到 native，与 SurfaceControl 焦点事务分开。"
+  },
+  {
+   "call": "void InputDispatcher::setFocusedApplicationLocked(...)",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:5869",
+   "what": "按 display 更新应用句柄；句柄变化时复位旧等待。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mFocusedApplicationHandlesByDisplay",
+   "before": "旧应用句柄",
+   "after": "新应用句柄（或删除）",
+   "note": "按 display 维护，焦点目标查找从这里取应用。"
+  }
+ ],
+ "threads": "WMS 主线程（system_server）。",
+ "pitfalls": [
+  "把「焦点应用」当成「焦点窗口」：WMS 设置了应用，不代表任何窗口拿到了输入焦点。",
+  "以为 Java 侧 setFocusedApplication(null) 会清掉原生 map：JNI 对 null 句柄提前返回。"
+ ],
+ "debug": [
+  "看 setFocusedApplication 的 displayId 与 handle 名，确认是哪个应用。",
+  "对比同一时刻 FocusResolver 是否存在可聚焦窗口。"
+ ],
+ "next": "原生侧如何记录这个应用？见第 2 步。",
+ "step": "s01"
+}

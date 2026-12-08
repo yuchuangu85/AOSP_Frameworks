@@ -984,6 +984,7 @@ def main():
         'classes': topic['classes'],
         'methods': methods,
         'cards': topic.get('cards', []),
+        'facts': topic.get('facts', []),
         'glossary': topic.get('glossary', []),
         'scenario': topic.get('scenario', {}),
         'learningPath': topic.get('learningPath', []),
@@ -1043,6 +1044,14 @@ def main():
           % (inv_stats['methods'], inv_stats['methodLoc'], inv_stats['coveredMethods'],
              inv_stats['coveredMethodLoc'],
              100.0 * inv_stats['coveredMethodLoc'] / max(inv_stats['methodLoc'], 1)))
+    # docs/Model → models/ 的发布副本（整体刷新），再刷新导航页
+    try:
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)
+        import build_models
+        build_models.main()
+    except Exception as e:
+        print('models sync skipped:', e)
     try:
         if ROOT not in sys.path:
             sys.path.insert(0, ROOT)

@@ -1,0 +1,50 @@
+{
+ "title": "清计时 ≠ 丢事件：enqueueFocusEventLocked 把按键放回队头",
+ "tldr": "焦点变化时若 mPendingEvent 非空，enqueueFocusEventLocked 把它重新排到队首，使原按键按新焦点重新查找目标。",
+ "why": "这条最容易被误解成「切换应用就把按键丢了」。实际上按键会被重新入队；触摸触发的 BLOCKED 裁剪是另一条分支，不能从「焦点变了」推断出来。",
+ "concepts": [
+  {
+   "term": "enqueueFocusEventLocked",
+   "text": "把挂起事件放到队首，等待重新派发。"
+  },
+  {
+   "term": "BLOCKED 裁剪",
+   "text": "触摸按下导致前序按键被标记阻塞的独立分支。"
+  }
+ ],
+ "walk": [
+  {
+   "call": "void InputDispatcher::enqueueFocusEventLocked(const sp<IBinder>& windowToken, bool hasFocus,",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1794",
+   "what": "把 mPendingEvent 移回队首。"
+  },
+  {
+   "call": "if (dropReason == DropReason::NOT_DROPPED && mNextUnblockedEvent) {",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1311",
+   "what": "BLOCKED 裁剪需要 mNextUnblockedEvent。"
+  },
+  {
+   "call": "void InputDispatcher::releasePendingEventLocked() {",
+   "ref": "native/services/inputflinger/dispatcher/InputDispatcher.cpp:1355",
+   "what": "真正释放事件的入口。"
+  }
+ ],
+ "state": [
+  {
+   "field": "mPendingEvent",
+   "before": "挂起",
+   "after": "重新入队",
+   "note": "复位不丢弃事件，重入队是独立动作。"
+  }
+ ],
+ "threads": "输入派发线程。",
+ "pitfalls": [
+  "以为切换应用会丢弃按键。",
+  "把触摸裁剪和焦点等待复位混为一谈。"
+ ],
+ "debug": [
+  "观察按键是否最终到达 B 的窗口。"
+ ],
+ "next": "上报后如何恢复？见第 20 步。",
+ "step": "s19"
+}

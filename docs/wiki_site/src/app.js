@@ -92,6 +92,54 @@ function initTheme() {
   });
 }
 
+/* ------------------------------ rail 显示 / 隐藏 */
+// 整页固定为视口高度，stage 吃掉剩余高度；目录是否显示记在 localStorage。
+// 宽屏按钮在 header，窄屏（rail 堆到页面上方）按钮在 stage 顶部，二者共用同一状态。
+const RAIL_KEY = 'st-rail';
+
+function railVisible() {
+  return !$('.app').classList.contains('rail-off');
+}
+
+function applyRail() {
+  const on = railVisible();
+  ['#rail-toggle', '#rail-toggle-inline'].forEach(sel => {
+    const b = $(sel);
+    if (!b) return;
+    b.setAttribute('aria-pressed', String(on));
+    b.title = (on ? '隐藏' : '显示') + '左侧目录（快捷键 b）';
+  });
+  // 目录收起/展开改变了 stage 宽度与高度，图需要重新贴合容器
+  if (typeof relayoutDiagrams === 'function') relayoutDiagrams();
+}
+
+function toggleRail(force) {
+  const app = $('.app');
+  const on = typeof force === 'boolean' ? force : !railVisible();
+  app.classList.toggle('rail-off', !on);
+  try { localStorage.setItem(RAIL_KEY, on ? '1' : '0'); } catch (e) { /* 忽略隐私模式 */ }
+  applyRail();
+}
+
+function initRail() {
+  let saved = null;
+  try { saved = localStorage.getItem(RAIL_KEY); } catch (e) { /* 忽略 */ }
+  if (saved === '0') $('.app').classList.add('rail-off');
+  ['#rail-toggle', '#rail-toggle-inline'].forEach(sel => {
+    const b = $(sel);
+    if (b) b.addEventListener('click', () => toggleRail());
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'b' && e.key !== 'B') return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const tag = (e.target.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    e.preventDefault();
+    toggleRail();
+  });
+  applyRail();
+}
+
 /* ------------------------------ header */
 function renderHeader() {
   const s = P.stats;
@@ -381,13 +429,13 @@ function renderDiagramHints() {
   const set = (id, txt) => { const n = $('#' + id); if (n && txt) n.textContent = txt; };
   set('hint-arch', (d.arch
     ? '按行从上到下 = 时间推进；每列 = 谁在干活；箭头灰字 = 数据形态'
-    : '实线=同步调用 · 虚线=oneway / Binder 单程') + '；Ctrl+滚轮缩放 / 滚轮或拖拽平移');
+    : '实线=同步调用 · 虚线=oneway / Binder 单程') + '；Ctrl+滚轮缩放 / 滚轮滚动 / 按住拖拽平移');
   set('hint-seq', (d.seq
     ? '横轴 = 参与者，纵轴 = 时间；灰字 = 数据；红块 = 阻塞；点消息跳步骤'
-    : '点击任意消息 → 跳到对应步骤') + '；Ctrl+滚轮缩放 / 滚轮或拖拽平移');
+    : '点击任意消息 → 跳到对应步骤') + '；Ctrl+滚轮缩放 / 滚轮滚动 / 按住拖拽平移');
   set('hint-flow', (d.flow
     ? 'A 判定 / B 入队 / C 合成；侧边通道是重试回路'
-    : '含无 player / 异常两条降级路径') + '；Ctrl+滚轮缩放 / 滚轮或拖拽平移');
+    : '含无 player / 异常两条降级路径') + '；Ctrl+滚轮缩放 / 滚轮滚动 / 按住拖拽平移');
 }
 
 function renderDiagrams() {
@@ -405,8 +453,32 @@ function renderDiagrams() {
 
 
 /* ------------------------------ zoom / pan for diagrams */
-const ZOOM_MIN = 0.4, ZOOM_MAX = 6;
+const ZOOM_MIN = 0.2, ZOOM_MAX = 6;      // 手动缩放的下限；「适应」按需用到 FIT_MIN
+const FIT_MIN = 0.1;
 const zoomers = [];
+
+// 切标签 / 收起目录 / 窗口尺寸变化后：所有图回到默认 100% 并从左上角看起
+// （用户手动缩放过的状态在切换视图时本来就该重置；滚动查看由容器自身负责）。
+function relayoutDiagrams() {
+  // 等布局落定再量：宏任务 → 帧 → 下一帧，再补一次（面板/滚动条常常要到第二帧才稳定）。
+  // 只重贴合仍处于「自动适应」的图（用户没手动缩放平移过）。
+  // 注意：不能靠 clientHeight 判断视图是否可见——图容器有 min-height，隐藏视图里也能量到高度。
+  // 用户手动缩放/平移过：保持原样；否则恢复默认 100%（图比容器大时重新夹紧，避免悬在空白处）
+  const pass = () => zoomers.forEach(z => {
+    if (!z.st.wrap.isConnected) return;
+    if (z.st.home) z.hide();
+  });
+  setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(() => {
+    pass();
+    requestAnimationFrame(pass);
+  })), 0);
+}
+
+let relayoutTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(relayoutTimer);
+  relayoutTimer = setTimeout(relayoutDiagrams, 120);
+});
 
 function initZoomPan(sel) {
   const wrap = $(sel);
@@ -435,8 +507,11 @@ function initZoomPan(sel) {
   svg.style.maxWidth = 'none';
   svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
 
-  const st = { scale: 1, tx: 0, ty: 0, wrap, svg, naturalW, naturalH };
+  // autoFit：用户还没手动缩放/平移过 —— 只有此时容器尺寸变化才自动重新「适应」
+  const st = { scale: 1, tx: 0, ty: 0, wrap, svg, naturalW, naturalH, autoFit: true, home: true };
 
+  // 控件放在面板标题栏右侧，不压住图（图占满整个剩余高度）
+  const slot = wrap.closest('.panel') && wrap.closest('.panel').querySelector('.panel-hd .panel-tools');
   const ui = el('div', 'zoom-ui');
   ui.innerHTML =
     '<button type="button" data-z="out" title="缩小（Ctrl+滚轮 / -）">−</button>' +
@@ -444,8 +519,8 @@ function initZoomPan(sel) {
     '<button type="button" data-z="in" title="放大（Ctrl+滚轮 / +）">+</button>' +
     '<button type="button" data-z="fit" title="适应宽度（0）">适应</button>' +
     '<button type="button" data-z="reset" title="回到 100%">还原</button>';
-  wrap.appendChild(ui);
-  const hint = el('div', 'zoom-hint', 'Ctrl/⌘ + 滚轮缩放 · 滚轮或拖拽平移 · 双击放大');
+  if (slot) slot.appendChild(ui); else wrap.appendChild(ui);
+  const hint = el('div', 'zoom-hint', 'Ctrl/⌘ + 滚轮缩放 · 滚轮滚动 · 按住拖拽平移 · 双击放大');
   wrap.appendChild(hint);
   const valEl = ui.querySelector('.zoom-val') || { textContent: '' };
 
@@ -469,6 +544,8 @@ function initZoomPan(sel) {
 
   // 以容器内某点（默认中心）为锚点缩放
   const zoomAt = (factor, cx, cy) => {
+    st.autoFit = false;
+    st.home = false;
     const rect = wrap.getBoundingClientRect();
     const px = cx == null ? rect.width / 2 : cx - rect.left;
     const py = cy == null ? rect.height / 2 : cy - rect.top;
@@ -487,18 +564,24 @@ function initZoomPan(sel) {
     const { w, h, sw, sh } = bounds();
     const vw = sw * st.scale, vh = sh * st.scale;
     const margin = 40;
+    // 比容器小：居中；比容器大：贴住左上，底部/右侧只留最小可见边距
+    // （给了边距，100% 显示且图比容器高时，滚到底也停得住、不贴边）
+    const padX = Math.min(margin, Math.max(0, w - vw));
+    const padY = Math.min(margin, Math.max(0, h - vh));
     if (vw <= w) st.tx = (w - vw) / 2;
-    else st.tx = Math.min(margin, Math.max(w - vw - margin, st.tx));
+    else st.tx = Math.min(padX, Math.max(w - vw - padX, st.tx));
     if (vh <= h) st.ty = (h - vh) / 2;
-    else st.ty = Math.min(margin, Math.max(h - vh - margin, st.ty));
+    else st.ty = Math.min(padY, Math.max(h - vh - padY, st.ty));
   };
 
-  // 初始视图：滚轮缩放已经能看到全貌时保持 1:1；否则按容器宽度整幅放进视野，避免一上来就要拖
-  // 「适应」：把整幅图缩进视野（仅按钮触发，不作为默认值）
+  // 「适应」：把整幅图缩进容器（时间序列图很长，通常取高度方向的缩放比）
   const fitAll = () => {
     const { w, h, sw, sh } = bounds();
+    // 容器还没布局出尺寸（视图刚显示 / 面板宽度为 0）时不算一次有效贴合，交给下一轮 relayout
+    if (w < 80 || h < 60) return;
     const k = Math.min(1, (w - 8) / sw, (h - 8) / sh);
-    st.scale = Math.max(ZOOM_MIN, k);
+    // 高度方向允许缩到比手动下限更小，否则超长的时序图（如 2370px 高）会被卡住看不全
+    st.scale = Math.max(FIT_MIN, Math.min(1, k));
     st.tx = (w - sw * st.scale) / 2;
     st.ty = (h - sh * st.scale) / 2;
     clampPan();
@@ -513,15 +596,28 @@ function initZoomPan(sel) {
     clampPan();
     apply();
   };
-  // 「适应」：整幅放进视野；「还原」：回到默认的 100%
+  // 「适应」：把整幅图缩进容器（chart 比容器大时通常取高度方向的缩放比）
   const fitWidth = () => { fitAll(); };
+  // 「还原」：回到默认的 100%（手动操作后保留点击瞬间的居中/夹紧行为）
   const reset = () => { to100(); };
+  // 默认视图 & 非手动状态下容器变化时的归位：严格 100%（1:1），与右上角显示的「100%」一致。
+  // 横向放得下就居中；纵向：图比容器矮时贴底（底部边框紧挨着，不留空白），比容器高时从顶部看起。
+  const toHome = () => {
+    to100();
+    const { w, h, sw, sh } = bounds();
+    if (w && sw < w) st.tx = (w - sw) / 2;
+    if (h && sh < h) st.ty = h - sh;
+    apply();
+  };
 
   ui.addEventListener('click', e => {
     const b = e.target.closest('button');
     if (!b) return;
     e.stopPropagation();
     const z = b.dataset.z;
+    // 「适应」「还原」= 回到默认状态（之后容器变化仍会自动归位）；+/− 才算手动接管
+    st.home = (z === 'fit' || z === 'reset');
+    st.autoFit = false;
     if (z === 'in') zoomAt(1.25);
     else if (z === 'out') zoomAt(1 / 1.25);
     else if (z === 'fit') fitWidth();
@@ -529,39 +625,40 @@ function initZoomPan(sel) {
   });
   ui.addEventListener('pointerdown', e => e.stopPropagation());
 
-  // 滚轮：默认交给容器上下滚动；Ctrl/⌘ + 滚轮才缩放
+  // 滚轮：只有 Ctrl/⌘ + 滚轮（含触控板捏合）才缩放，其余一律走浏览器原生滚动，
+  // 这样鼠标停在图上时页面/视图能正常上下滚（拖动画布改用按住左键拖拽）。
   wrap.addEventListener('wheel', e => {
     const zoomKey = e.ctrlKey || e.metaKey;
     if (!zoomKey) {
-      // 普通滚轮：手动平移，避免依赖容器原生滚动（图是绝对定位的）
-      const dy = e.deltaY;
-      const dx = e.deltaX;
-      if (!dy && !dx) return;
-      e.preventDefault();
-      st.ty -= dy;
-      st.tx -= dx;
-      clampPan();
-      apply();
+      if (!e.deltaY && !e.deltaX) return;
+      e.stopPropagation();
       return;
     }
-    // Ctrl/⌘ + 滚轮：缩放（浏览器把触控板捏合也映射成 ctrlKey + wheel，所以捏合同样可用）
     e.preventDefault();
     const factor = Math.exp(-e.deltaY * 0.0015);
     zoomAt(factor, e.clientX, e.clientY);
   }, { passive: false });
 
-  // 拖拽平移
-  let dragging = false, lastX = 0, lastY = 0, moved = 0;
+  // 拖拽平移：必须「按住左键后移动超过阈值」才算拖拽，
+  // 单击不会挪动图（图上还有可点击的消息/节点），滚轮也不再改平移量。
+  const DRAG_START = 4;   // px：超过这个距离才进入拖拽
+  let pressing = false, dragging = false, lastX = 0, lastY = 0, downX = 0, downY = 0, moved = 0;
   wrap.addEventListener('pointerdown', e => {
     if (e.button !== 0 || e.target.closest('.zoom-ui')) return;
-    dragging = true; moved = 0;
-    lastX = e.clientX; lastY = e.clientY;
-    wrap.classList.add('is-dragging');
+    pressing = true; dragging = false; moved = 0;
+    lastX = downX = e.clientX; lastY = downY = e.clientY;
     wrap.setPointerCapture && wrap.setPointerCapture(e.pointerId);
   });
   wrap.addEventListener('pointermove', e => {
-    if (!dragging) return;
+    if (!pressing) return;
     const dx = e.clientX - lastX, dy = e.clientY - lastY;
+    if (!dragging) {
+      if (Math.abs(e.clientX - downX) + Math.abs(e.clientY - downY) < DRAG_START) return;
+      dragging = true;
+      st.autoFit = false;
+      st.home = false;
+      wrap.classList.add('is-dragging');
+    }
     moved += Math.abs(dx) + Math.abs(dy);
     lastX = e.clientX; lastY = e.clientY;
     st.tx += dx; st.ty += dy;
@@ -569,6 +666,7 @@ function initZoomPan(sel) {
     apply();
   });
   const endDrag = () => {
+    pressing = false;
     if (!dragging) return;
     dragging = false;
     wrap.classList.remove('is-dragging');
@@ -590,6 +688,8 @@ function initZoomPan(sel) {
   });
 
   wrap.addEventListener('keydown', e => {
+    st.autoFit = false;
+    st.home = false;
     if (e.key === '0') { reset(); }
     if (e.key === '+' || e.key === '=') { zoomAt(1.25); }
     if (e.key === '-' || e.key === '_') { zoomAt(1 / 1.25); }
@@ -600,13 +700,15 @@ function initZoomPan(sel) {
   if (window.ResizeObserver) {
     new ResizeObserver(() => {
       if (dragging) return;
-      if (!wrap.classList.contains('is-zoomed')) to100();
+      // 默认 100% 下容器变化时回到左上角，不要沿用上一次的平移量
+      if (!wrap.classList.contains('is-zoomed')) toHome();
       else { clampPan(); apply(); }
     }).observe(wrap);
   }
 
-  zoomers.push({ st, reset });
-  to100();
+  zoomers.push({ st, reset, fit: fitAll, hide: toHome });
+  // 默认 100%（1:1）：图按原始尺寸显示；比容器大时从左上角看起，可滚动/拖拽查看
+  toHome();
 }
 
 
@@ -896,17 +998,26 @@ function selectStep(id, opts = {}) {
   history.replaceState(null, '', '#' + id);
 }
 
+// 整块滚动的视图：面板不被 flex 压扁，视图自身吃掉剩余高度并滚动
+const SCROLL_VIEWS = new Set(['deep', 'risk']);
+
 function setTab(name) {
   state.tab = name;
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('is-on', t.dataset.tab === name));
-  document.querySelectorAll('.view').forEach(v => v.classList.toggle('is-on', v.id === 'view-' + name));
+  document.querySelectorAll('.view').forEach(v => {
+    v.classList.toggle('is-on', v.id === 'view-' + name);
+    v.classList.toggle('view-scroll', SCROLL_VIEWS.has(v.id.slice(5)));
+  });
   if (name === 'code') renderCode();
   if (name === 'deep') renderDeep();
+  // 刚显示的视图要等布局落定才有正确尺寸：图按容器重新贴合
+  relayoutDiagrams();
 }
 
 /* ------------------------------ boot */
 function boot() {
   initTheme();
+  initRail();
   renderHeader();
   renderRail();
   renderChunks();
