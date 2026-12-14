@@ -20,9 +20,12 @@
 #include <common/trace.h>
 #include <cutils/ashmem.h>
 #include <include/core/SkColorSpace.h>
+#include <log/log.h>
 #include <math/half.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <ui/ColorSpace.h>
+#include <ui/HdrRenderTypeUtils.h>
 
 #include <renderengine/ColorSpaces.h>
 #include "RuntimeEffectManager.h"
@@ -161,27 +164,6 @@ static ColorSpace toColorSpace(ui::Dataspace dataspace) {
     }
 }
 
-static float computeHlgScale() {
-    static constexpr auto input = 0.7498773651;
-    static constexpr auto a = 0.17883277;
-    static constexpr auto b = 1 - 4 * a;
-    const static auto c = 0.5 - a * std::log(4 * a);
-    // Returns about 265 nits -- After the typical HLG OOTF this would map to 203 nits under ideal
-    // conditions.
-    return (exp((input - c) / a) + b) / 12;
-}
-
-static float computePqScale() {
-    static constexpr auto input = 0.58068888104;
-    static constexpr auto m1 = 0.1593017578125;
-    static constexpr auto m2 = 78.84375;
-    static constexpr auto c1 = 0.8359375;
-    static constexpr auto c2 = 18.8515625;
-    static constexpr auto c3 = 18.6875;
-    // This should essetially return 203 nits
-    return pow((pow(input, 1 / m2) - c1) / (c2 - c3 * pow(input, 1 / m2)), 1 / m1);
-}
-
 LutShader::LutShader(RuntimeEffectManager& effectManager) {
     mEffect = effectManager.mKnownEffects[kLutEffect];
 }
@@ -190,8 +172,8 @@ sk_sp<SkShader> LutShader::generateLutShader(sk_sp<SkShader> input,
                                              const std::vector<float>& buffers,
                                              const int32_t offset, const int32_t length,
                                              const int32_t dimension, const int32_t size,
-                                             const int32_t samplingKey,
-                                             ui::Dataspace srcDataspace) {
+                                             const int32_t samplingKey, ui::Dataspace srcDataspace,
+                                             float normalizeScalar) {
     SFTRACE_NAME("lut shader");
     std::vector<half> buffer(length * 4); // 4 is for RGBA
     auto d = static_cast<LutProperties::Dimension>(dimension);
@@ -250,17 +232,6 @@ sk_sp<SkShader> LutShader::generateLutShader(sk_sp<SkShader> input,
                                             ? SkSamplingOptions(SkFilterMode::kLinear)
                                             : SkSamplingOptions());
 
-    float normalizeScalar = 1.0;
-    switch (srcDataspace & HAL_DATASPACE_TRANSFER_MASK) {
-        case HAL_DATASPACE_TRANSFER_HLG:
-            normalizeScalar = computeHlgScale();
-            break;
-        case HAL_DATASPACE_TRANSFER_ST2084:
-            normalizeScalar = computePqScale();
-            break;
-        default:
-            normalizeScalar = 1.0;
-    }
     const int uSize = static_cast<int>(size); // the size per dimension
     const int uKey = static_cast<int>(samplingKey);
     const int uDimension = static_cast<int>(dimension);
@@ -292,42 +263,38 @@ sk_sp<SkShader> LutShader::lutShader(sk_sp<SkShader>& input,
         mBuilder = std::make_unique<SkRuntimeShaderBuilder>(mEffect);
     }
 
+    if (!displayLuts || !displayLuts->isValid()) {
+        ALOGW("displayLuts is nullptr or invalid, skip LutShader!");
+        return input;
+    }
+
+    size_t maxEndOffset = displayLuts->getMaxEndOffset();
     auto& fd = displayLuts->getLutFileDescriptor();
-    if (fd.ok()) {
-        auto& offsets = displayLuts->offsets;
-        auto& lutProperties = displayLuts->lutProperties;
-        std::vector<float> buffers;
-        int fullLength = offsets[lutProperties.size() - 1];
-        if (lutProperties[lutProperties.size() - 1].dimension == 1) {
-            fullLength += lutProperties[lutProperties.size() - 1].size;
-        } else {
-            fullLength += (lutProperties[lutProperties.size() - 1].size *
-                           lutProperties[lutProperties.size() - 1].size *
-                           lutProperties[lutProperties.size() - 1].size * 3);
-        }
-        size_t bufferSize = fullLength * sizeof(float);
+    auto& offsets = displayLuts->offsets;
+    auto& lutProperties = displayLuts->lutProperties;
 
-        // decode the shared memory of luts
-        float* ptr =
-                (float*)mmap(NULL, bufferSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
-        if (ptr == MAP_FAILED) {
-            LOG_ALWAYS_FATAL("mmap failed");
-        }
-        buffers = std::vector<float>(ptr, ptr + fullLength);
-        munmap(ptr, bufferSize);
+    size_t bufferSize = static_cast<size_t>(ashmem_get_size_region(fd.get()));
 
-        for (size_t i = 0; i < offsets.size(); i++) {
-            int bufferSizePerLut = (i == offsets.size() - 1) ? buffers.size() - offsets[i]
-                                                             : offsets[i + 1] - offsets[i];
-            // divide by 3 for 3d Lut because of 3 (RGB) channels
-            if (static_cast<LutProperties::Dimension>(lutProperties[i].dimension) ==
-                LutProperties::Dimension::THREE_D) {
-                bufferSizePerLut /= 3;
-            }
-            input = generateLutShader(input, buffers, offsets[i], bufferSizePerLut,
-                                      lutProperties[i].dimension, lutProperties[i].size,
-                                      lutProperties[i].samplingKey, srcDataspace);
+    std::vector<float> buffers;
+    // decode the shared memory of luts
+    float* ptr = (float*)mmap(NULL, bufferSize, PROT_READ, MAP_SHARED, fd.get(), 0);
+    if (ptr == MAP_FAILED) {
+        ALOGW("mmap failed when decoding displayLuts");
+        return input;
+    }
+    buffers = std::vector<float>(ptr, ptr + maxEndOffset);
+    munmap(ptr, bufferSize);
+
+    for (size_t i = 0; i < offsets.size(); i++) {
+        size_t elementsNeededPerChannel = lutProperties[i].getElementsNeededPerChannel();
+        if (elementsNeededPerChannel == 0) {
+            ALOGW("Invalid elementsNeededPerChannel at index %zu", i);
+            return input;
         }
+        const float normalizeScalar = i == 0 ? getSdrRelativeScaleFactor(srcDataspace) : 1.0f;
+        input = generateLutShader(input, buffers, offsets[i], elementsNeededPerChannel,
+                                  lutProperties[i].dimension, lutProperties[i].size,
+                                  lutProperties[i].samplingKey, srcDataspace, normalizeScalar);
     }
     return input;
 }

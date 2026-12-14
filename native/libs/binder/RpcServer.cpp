@@ -352,7 +352,8 @@ status_t RpcServer::acceptConnection(
         RpcMutexLockGuard _l(mLock);
         RpcMaybeThread thread =
                 RpcMaybeThread(&RpcServer::establishConnection, sp<RpcServer>::fromExisting(this),
-                               std::move(clientFd), addr, addrLen, std::move(joinFn));
+                               std::move(clientFd), addr, addrLen, std::move(joinFn),
+                               /* incomingSetupFn */ nullptr);
         auto& threadRef = mConnectingThreads[thread.get_id()];
         threadRef = std::move(thread);
         rpcJoinIfSingleThreaded(threadRef);
@@ -430,7 +431,8 @@ size_t RpcServer::numUninitializedSessions() {
 void RpcServer::establishConnection(
         sp<RpcServer>&& server, RpcTransportFd clientFd, std::array<uint8_t, kRpcAddressSize> addr,
         size_t addrLen,
-        std::function<void(sp<RpcSession>&&, RpcSession::PreJoinSetupResult&&)>&& joinFn) {
+        std::function<void(sp<RpcSession>&&, RpcSession::PreJoinSetupResult&&)>&& joinFn,
+        std::function<void(sp<RpcSession>&&, RpcSession::PreJoinSetupResult&&)>&& incomingSetupFn) {
     // mShutdownTrigger can only be cleared once connection threads have joined.
     // It must be set before this thread is started
     LOG_ALWAYS_FATAL_IF(server->mShutdownTrigger == nullptr);
@@ -498,19 +500,26 @@ void RpcServer::establishConnection(
         incoming = header.options & RPC_CONNECTION_OPTION_INCOMING;
         protocolVersion = std::min(header.version,
                                    server->mProtocolVersion.value_or(RPC_WIRE_PROTOCOL_VERSION));
-        requestingNewSession = sessionId.empty();
+        if (protocolVersion < RPC_WIRE_PROTOCOL_VERSION_MIN) {
+            ALOGE("Rejecting connection: protocol version %u is too old (min=%u)", protocolVersion,
+                  RPC_WIRE_PROTOCOL_VERSION_MIN);
+            status = BAD_VALUE;
+        } else {
+            requestingNewSession = sessionId.empty();
 
-        if (requestingNewSession) {
-            RpcNewSessionResponse response{
-                    .version = protocolVersion,
-            };
+            if (requestingNewSession) {
+                RpcNewSessionResponse response{
+                        .version = protocolVersion,
+                };
 
-            iovec iov{&response, sizeof(response)};
-            status = client->interruptableWriteFully(server->mShutdownTrigger.get(), &iov, 1,
-                                                     std::nullopt, nullptr);
-            if (status != OK) {
-                ALOGE("Failed to send new session response: %s", statusToString(status).c_str());
-                // still need to cleanup before we can return
+                iovec iov{&response, sizeof(response)};
+                status = client->interruptableWriteFully(server->mShutdownTrigger.get(), &iov, 1,
+                                                         std::nullopt, nullptr);
+                if (status != OK) {
+                    ALOGE("Failed to send new session response: %s",
+                          statusToString(status).c_str());
+                    // still need to cleanup before we can return
+                }
             }
         }
     }
@@ -609,8 +618,22 @@ void RpcServer::establishConnection(
         }
 
         if (incoming) {
-            LOG_ALWAYS_FATAL_IF(OK != session->addOutgoingConnection(std::move(client), true),
-                                "server state must already be initialized");
+            sp<RpcSession::RpcConnection> connection;
+            status_t incomingStatus =
+                    session->addOutgoingConnection(std::move(client), true, &connection);
+            if (incomingStatus == DEAD_OBJECT) {
+                ALOGE("Connection request to a dead session. Rejecting connection.");
+                return;
+            }
+            LOG_ALWAYS_FATAL_IF(OK != incomingStatus, "Adding outgoing connection failed with %s",
+                                statusToString(incomingStatus).c_str());
+            if (incomingSetupFn) {
+                incomingSetupFn(std::move(session),
+                                RpcSession::PreJoinSetupResult{
+                                        .connection = std::move(connection),
+                                        .status = OK,
+                                });
+            }
             return;
         }
 

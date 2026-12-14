@@ -54,7 +54,6 @@ import static android.app.ActivityManagerInternal.ALLOW_FULL_ONLY;
 import static android.app.ActivityManagerInternal.ALLOW_NON_FULL;
 import static android.app.ActivityManagerInternal.MEDIA_PROJECTION_TOKEN_EVENT_CREATED;
 import static android.app.ActivityManagerInternal.MEDIA_PROJECTION_TOKEN_EVENT_DESTROYED;
-import static android.app.ActivityManagerInternal.OOM_ADJ_REASON_BACKUP;
 import static android.app.ActivityManagerInternal.OOM_ADJ_REASON_PROCESS_BEGIN;
 import static android.app.ActivityManagerInternal.OOM_ADJ_REASON_PROCESS_END;
 import static android.app.ActivityManagerInternal.OOM_ADJ_REASON_SHELL;
@@ -65,7 +64,6 @@ import static android.app.ProcessMemoryState.HOSTING_COMPONENT_TYPE_BACKUP;
 import static android.app.ProcessMemoryState.HOSTING_COMPONENT_TYPE_INSTRUMENTATION;
 import static android.app.ProcessMemoryState.HOSTING_COMPONENT_TYPE_PERSISTENT;
 import static android.app.ProcessMemoryState.HOSTING_COMPONENT_TYPE_SYSTEM;
-import static android.app.privatecompute.flags.Flags.enablePccFrameworkSupport;
 import static android.content.pm.ApplicationInfo.HIDDEN_API_ENFORCEMENT_DEFAULT;
 import static android.content.pm.PackageManager.GET_SHARED_LIBRARY_FILES;
 import static android.content.pm.PackageManager.MATCH_ALL;
@@ -77,16 +75,6 @@ import static android.content.pm.PackageManager.MATCH_SYSTEM_ONLY;
 import static android.content.pm.PackageManager.MATCH_UNINSTALLED_PACKAGES;
 import static android.content.pm.PackageManager.PERMISSION_GRANTED;
 import static android.content.pm.PackageManager.SIGNATURE_NO_MATCH;
-import static android.internal.perfetto.protos.AndroidTrackEventOuterClass.AndroidProcessStartEvent.BIND_APPLICATION_DELAY_MS;
-import static android.internal.perfetto.protos.AndroidTrackEventOuterClass.AndroidProcessStartEvent.HOSTING_NAME;
-import static android.internal.perfetto.protos.AndroidTrackEventOuterClass.AndroidProcessStartEvent.HOSTING_TYPE;
-import static android.internal.perfetto.protos.AndroidTrackEventOuterClass.AndroidProcessStartEvent.PID;
-import static android.internal.perfetto.protos.AndroidTrackEventOuterClass.AndroidProcessStartEvent.PROCESS_NAME;
-import static android.internal.perfetto.protos.AndroidTrackEventOuterClass.AndroidProcessStartEvent.PROCESS_START_DELAY_MS;
-import static android.internal.perfetto.protos.AndroidTrackEventOuterClass.AndroidProcessStartEvent.TRIGGER_TYPE;
-import static android.internal.perfetto.protos.AndroidTrackEventOuterClass.AndroidProcessStartEvent.UID;
-import static android.internal.perfetto.protos.AndroidTrackEventOuterClass.AndroidTrackEvent.BINDER_DIED_EVENT;
-import static android.internal.perfetto.protos.AndroidTrackEventOuterClass.AndroidTrackEvent.PROCESS_START_EVENT;
 import static android.net.ConnectivityManager.BLOCKED_REASON_NONE;
 import static android.os.FactoryTest.FACTORY_TEST_OFF;
 import static android.os.IServiceManager.DUMP_FLAG_PRIORITY_CRITICAL;
@@ -96,6 +84,7 @@ import static android.os.IServiceManager.DUMP_FLAG_PROTO;
 import static android.os.InputConstants.DEFAULT_DISPATCHING_TIMEOUT_MILLIS;
 import static android.os.PerfettoCategories.BIG_LOCKS_CATEGORY;
 import static android.os.PerfettoCategories.PROC_LIFECYCLE_CATEGORY;
+import static android.os.PerfettoCategories.PROC_LIFECYCLE_TRACK_NAME;
 import static android.os.PowerExemptionManager.REASON_ACTIVITY_VISIBILITY_GRACE_PERIOD;
 import static android.os.PowerExemptionManager.REASON_BACKGROUND_ACTIVITY_PERMISSION;
 import static android.os.PowerExemptionManager.REASON_BOOT_COMPLETED;
@@ -146,16 +135,52 @@ import static android.os.Process.setThreadScheduler;
 import static android.provider.Settings.Global.ALWAYS_FINISH_ACTIVITIES;
 import static android.provider.Settings.Global.DEBUG_APP;
 import static android.provider.Settings.Global.WAIT_FOR_DEBUGGER;
-import static android.security.Flags.preventIntentRedirect;
-import static android.security.Flags.preventIntentRedirectCollectNestedKeysOnServerIfNotCollected;
 import static android.server.Flags.enableThemeService;
 import static android.util.FeatureFlagUtils.SETTINGS_ENABLE_MONITOR_PHANTOM_PROCS;
 import static android.view.Display.DEFAULT_DISPLAY;
 import static android.view.Display.INVALID_DISPLAY;
 
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidProcessStartEvent.BIND_APPLICATION_DELAY_MS;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidProcessStartEvent.CALLER_UID;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidProcessStartEvent.DEFINING_UID;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidProcessStartEvent.HOSTING_NAME;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidProcessStartEvent.HOSTING_TYPE;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidProcessStartEvent.HOSTING_ZYGOTE_VARIANT;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidProcessStartEvent.PACKAGE_UID;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidProcessStartEvent.PID;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidProcessStartEvent.PROCESS_NAME;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidProcessStartEvent.PROCESS_START_DELAY_MS;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidProcessStartEvent.START_SEQ_ID;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidProcessStartEvent.TRIGGER_TYPE;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidProcessStartEvent.UID;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.FrameworksBaseTrackEvent.BINDER_DIED_EVENT;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.FrameworksBaseTrackEvent.PROCESS_START_EVENT;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.HOSTING_ZYGOTE_VARIANT_LEGACY;
+import static com.android.internal.FrameworksBaseTrackEventOuterClass.HOSTING_ZYGOTE_VARIANT_NATIVE;
 import static com.android.internal.util.FrameworkStatsLog.EXTRA_INTENT_KEYS_COLLECTED_ON_SERVER;
 import static com.android.internal.util.FrameworkStatsLog.INTENT_CREATOR_TOKEN_ADDED;
+import static com.android.internal.util.FrameworkStatsLog.PROCESS_START_TIME__HOSTING_ZYGOTE_VARIANT__HOSTING_ZYGOTE_VARIANT_LEGACY;
+import static com.android.internal.util.FrameworkStatsLog.PROCESS_START_TIME__HOSTING_ZYGOTE_VARIANT__HOSTING_ZYGOTE_VARIANT_NATIVE;
+import static com.android.internal.util.FrameworkStatsLog.PROCESS_START_TIME__HOSTING_ZYGOTE_VARIANT__HOSTING_ZYGOTE_VARIANT_UNKNOWN;
 import static com.android.internal.util.FrameworkStatsLog.UNSAFE_INTENT_EVENT_REPORTED__EVENT_TYPE__NEW_MUTABLE_IMPLICIT_PENDING_INTENT_RETRIEVED;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_ALLOW_TYPE_REPORTED__ALLOW_TYPE__ALLOWED_BY_RULES;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_ALLOW_TYPE_REPORTED__ALLOW_TYPE__ALLOWED_PER_MANIFEST;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__ASSOCIATION_OUTCOME__ALLOWED;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__ASSOCIATION_OUTCOME__DISALLOWED;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__ASSOCIATION_FROM_SYSTEM_UID;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__ASSOCIATION_WITH_SYSTEM_UID;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__NOT_PERMITTED_PER_ALLOW_COMPONENT_ACCESS;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__PERMITTED_PER_ALLOW_COMPONENT_ACCESS;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__SAME_UID;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__SELF_ASSOCIATION;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__ASSOCIATION_FROM_SYSTEM_UID;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__ASSOCIATION_WITH_SYSTEM_UID;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__NOT_PERMITTED_BY_ALLOW_ASSOCIATION;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__PACKAGE_ALLOW_ASSOCIATION_ABSENT;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__PERMITTED_BY_ALLOW_ASSOCIATION;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__SAME_UID;
+import static com.android.os.privatecompute.PrivateComputeAtomsLog.PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN;
 import static com.android.sdksandbox.flags.Flags.sdkSandboxInstrumentationInfo;
 import static com.android.server.am.ActiveServices.FGS_SAW_RESTRICTIONS;
 import static com.android.server.am.ActivityManagerDebugConfig.DEBUG_ALL;
@@ -168,6 +193,7 @@ import static com.android.server.am.ActivityManagerDebugConfig.DEBUG_OOM_ADJ;
 import static com.android.server.am.ActivityManagerDebugConfig.DEBUG_POWER;
 import static com.android.server.am.ActivityManagerDebugConfig.DEBUG_PROCESSES;
 import static com.android.server.am.ActivityManagerDebugConfig.DEBUG_PROCESS_OBSERVERS;
+import static com.android.server.am.ActivityManagerDebugConfig.DEBUG_PSS;
 import static com.android.server.am.ActivityManagerDebugConfig.DEBUG_SERVICE;
 import static com.android.server.am.ActivityManagerDebugConfig.DEBUG_USAGE_STATS;
 import static com.android.server.am.ActivityManagerDebugConfig.LOG_WRITER_INFO;
@@ -183,10 +209,10 @@ import static com.android.server.am.ActivityManagerDebugConfig.POSTFIX_SERVICE;
 import static com.android.server.am.ActivityManagerDebugConfig.POSTFIX_UID_OBSERVERS;
 import static com.android.server.am.ActivityManagerDebugConfig.TAG_AM;
 import static com.android.server.am.ActivityManagerDebugConfig.TAG_WITH_CLASS_NAME;
+import static com.android.server.am.ActivityManagerUtils.getDefiningUidOrFallback;
+import static com.android.server.am.AppProfiler.TAG_PSS;
 import static com.android.server.am.CachedAppOptimizer.getUnfreezeReasonCodeFromOomAdjReason;
-import static com.android.server.am.Flags.FLAG_FGS_DELEGATE_SYSTEM_API;
 import static com.android.server.am.Flags.FLAG_GET_PACKAGE_NAMES_FOR_PID_API;
-import static com.android.server.am.LogcatFetcher.LOGCAT_TIMEOUT_SEC;
 import static com.android.server.am.LogcatFetcher.RESERVED_BYTES_PER_LOGCAT_LINE;
 import static com.android.server.am.ProcessList.ProcStartHandler;
 import static com.android.server.am.ProcessList.TAG_PROCESS_OBSERVERS;
@@ -210,7 +236,6 @@ import static com.android.server.am.psc.Constants.SERVICE_B_ADJ;
 import static com.android.server.am.psc.Constants.SYSTEM_ADJ;
 import static com.android.server.am.psc.Constants.UNKNOWN_ADJ;
 import static com.android.server.am.psc.Constants.VISIBLE_APP_ADJ;
-import static com.android.server.am.psc.PlatformCompatCache.CACHED_COMPAT_CHANGE_USE_SHORT_FGS_USAGE_INTERACTION_TIME;
 import static com.android.server.flags.Flags.disableSystemCompaction;
 import static com.android.server.net.NetworkPolicyManagerInternal.updateBlockedReasonsWithProcState;
 import static com.android.server.pm.PackageManagerService.PLATFORM_PACKAGE_NAME;
@@ -237,6 +262,7 @@ import android.Manifest;
 import android.Manifest.permission;
 import android.annotation.EnforcePermission;
 import android.annotation.FlaggedApi;
+import android.annotation.Hide;
 import android.annotation.IntDef;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
@@ -254,6 +280,7 @@ import android.app.ActivityManager;
 import android.app.ActivityManager.ForegroundServiceApiType;
 import android.app.ActivityManager.PendingIntentInfo;
 import android.app.ActivityManager.ProcessCapability;
+import android.app.ActivityManager.ProcessObserverFlags;
 import android.app.ActivityManager.RestrictionLevel;
 import android.app.ActivityManager.RunningTaskInfo;
 import android.app.ActivityManager.UidFrozenStateChangedCallback.UidFrozenState;
@@ -263,9 +290,11 @@ import android.app.ActivityManagerInternal.BroadcastEventListener;
 import android.app.ActivityManagerInternal.ForegroundServiceStateListener;
 import android.app.ActivityManagerInternal.MediaProjectionTokenEvent;
 import android.app.ActivityManagerInternal.OomAdjReason;
+import android.app.ActivityOptions.SourceInfo.SourceType;
 import android.app.ActivityTaskManager.RootTaskInfo;
 import android.app.ActivityThread;
 import android.app.AnrController;
+import android.app.AnrTypes;
 import android.app.AnrTypes.AnrType;
 import android.app.AppGlobals;
 import android.app.AppLockInternal;
@@ -274,6 +303,7 @@ import android.app.AppOpsManager.AttributionFlags;
 import android.app.AppOpsManagerInternal.CheckOpsDelegate;
 import android.app.ApplicationErrorReport;
 import android.app.ApplicationExitInfo;
+import android.app.ApplicationExitInfo.Reason;
 import android.app.ApplicationExitInfo.SubReason;
 import android.app.ApplicationStartInfo;
 import android.app.ApplicationThreadConstants;
@@ -308,6 +338,7 @@ import android.app.PendingIntent;
 import android.app.PendingIntentStats;
 import android.app.ProcessMemoryState;
 import android.app.ProfilerInfo;
+import android.app.RemoteServiceException;
 import android.app.ServiceStartNotAllowedException;
 import android.app.WaitResult;
 import android.app.assist.ActivityId;
@@ -371,7 +402,6 @@ import android.database.ContentObserver;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.DisplayManagerInternal;
-import android.internal.perfetto.protos.AndroidTrackEventOuterClass.AndroidBinderDiedEvent;
 import android.net.Uri;
 import android.os.AppZygote;
 import android.os.BatteryStats;
@@ -452,10 +482,12 @@ import android.util.proto.ProtoUtils;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.LayoutInflater;
+import android.view.SurfaceControl;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.autofill.AutofillManagerInternal;
 
+import com.android.internal.FrameworksBaseTrackEventOuterClass.AndroidBinderDiedEvent;
 import com.android.internal.annotations.CompositeRWLock;
 import com.android.internal.annotations.GuardedBy;
 import com.android.internal.annotations.SystemServerLock;
@@ -482,6 +514,7 @@ import com.android.internal.os.IResultReceiver;
 import com.android.internal.os.ProcessCpuTracker;
 import com.android.internal.os.SomeArgs;
 import com.android.internal.os.TimeoutRecord;
+import com.android.internal.os.TimeoutRecordTracker;
 import com.android.internal.os.TransferPipe;
 import com.android.internal.os.Zygote;
 import com.android.internal.pm.pkg.parsing.ParsingPackageUtils;
@@ -511,10 +544,13 @@ import com.android.server.SystemServiceManager;
 import com.android.server.ThreadPriorityBooster;
 import com.android.server.Watchdog;
 import com.android.server.am.LowMemDetector.MemFactor;
+import com.android.server.am.ProcessStateInfoMap.ProcessStateInfo;
 import com.android.server.am.psc.ActiveUidsInternal;
 import com.android.server.am.psc.Constants.OomAdjust;
+import com.android.server.am.psc.Constants.SchedGroup;
 import com.android.server.am.psc.OomAdjuster;
 import com.android.server.am.psc.OomAdjusterDebugLogger;
+import com.android.server.am.psc.ProcStatsUpdater;
 import com.android.server.am.psc.ProcessListInternal.ProcessChangeItem;
 import com.android.server.am.psc.ProcessRecordInternal;
 import com.android.server.am.psc.ProcessStateController;
@@ -527,6 +563,7 @@ import com.android.server.criticalevents.CriticalEventLog;
 import com.android.server.firewall.IntentFirewall;
 import com.android.server.graphics.fonts.FontManagerInternal;
 import com.android.server.job.JobSchedulerInternal;
+import com.android.server.modes.ContextualModeManagerInternal;
 import com.android.server.net.NetworkManagementInternal;
 import com.android.server.os.NativeTombstoneManager;
 import com.android.server.pm.Installer;
@@ -567,7 +604,6 @@ import java.io.FileDescriptor;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.lang.ref.WeakReference;
 import java.time.Duration;
@@ -596,6 +632,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
@@ -639,7 +676,8 @@ public class ActivityManagerService extends IActivityManager.Stub
     private static final String SHELL_APP_PACKAGE = "com.android.shell";
 
     // The flags that are set for all calls we make to the package manager.
-    public static final int STOCK_PM_FLAGS = PackageManager.GET_SHARED_LIBRARY_FILES;
+    public static final long STOCK_PM_FLAGS = PackageManager.GET_SHARED_LIBRARY_FILES
+            | PackageManager.GET_MEMORY_BUDGETS;
 
     static final String SYSTEM_USER_HOME_NEEDED = "ro.system_user_home_needed";
 
@@ -674,20 +712,33 @@ public class ActivityManagerService extends IActivityManager.Stub
     })
     public @interface AssociationType {}
 
+    @IntDef(prefix = {"COMPONENT_ACCESS_"}, value = {
+            COMPONENT_ACCESS_NO_POLICY,
+            COMPONENT_ACCESS_ALLOWED,
+            COMPONENT_ACCESS_DENIED,
+    })
+    private @interface ComponentAccessResult {}
+
+    private static final int COMPONENT_ACCESS_NO_POLICY = 0;
+    private static final int COMPONENT_ACCESS_ALLOWED = 1;
+    private static final int COMPONENT_ACCESS_DENIED = 2;
+
     /**
      * A content provider association.
-     * @hide
      */
+    @Hide
     public static final int ASSOCIATION_TYPE_PROVIDER = 1;
+
     /**
      * A broadcast receiver association.
-     * @hide
      */
+    @Hide
     public static final int ASSOCIATION_TYPE_RECEIVER = 2;
+
     /**
      * A service association.
-     * @hide
      */
+    @Hide
     public static final int ASSOCIATION_TYPE_SERVICE = 3;
 
     public static final int MY_PID = myPid();
@@ -774,6 +825,7 @@ public class ActivityManagerService extends IActivityManager.Stub
     public final IntentFirewall mIntentFirewall;
 
     private MemoryLimiter mMemoryLimiter;
+    private MemoryBudgetService mMemoryBudgetService;
 
     /**
      * The global lock for AMS, it's de-facto the ActivityManagerService object as of now.
@@ -838,9 +890,9 @@ public class ActivityManagerService extends IActivityManager.Stub
     // methods require access while holding a lock, while others do not.
     BroadcastController mBroadcastController;
 
-    TraceErrorLogger mTraceErrorLogger;
+    TimeoutRecordTracker mTimeoutRecordTracker;
 
-    private volatile int mDeviceOwnerUid = INVALID_UID;
+    private volatile int mDeviceDpcUid = INVALID_UID;
 
     /**
      * Map userId to its companion app uids.
@@ -920,58 +972,50 @@ public class ActivityManagerService extends IActivityManager.Stub
      * Emits a trace event indicating the start of an attempt to acquire the main AMS lock.
      */
     public static void traceBeforeAmsLock() {
-        if (android.os.Flags.perfettoSdkTracingV3()) {
-            com.android.internal.dev.perfetto.sdk.PerfettoTrace.instant(BIG_LOCKS_CATEGORY,
-                    "ams_lock_acquire").emit();
-        }
+        com.android.internal.dev.perfetto.sdk.PerfettoTrace
+                .instant(BIG_LOCKS_CATEGORY, "ams_lock_acquire")
+                .emit();
     }
 
     /**
      * Emits a trace event indicating that the main AMS lock has been acquired and is now held.
      */
     public static void traceAfterAmsLock() {
-        if (android.os.Flags.perfettoSdkTracingV3()) {
-            com.android.internal.dev.perfetto.sdk.PerfettoTrace.begin(BIG_LOCKS_CATEGORY,
-                    "ams_lock_held").emit();
-        }
+        com.android.internal.dev.perfetto.sdk.PerfettoTrace
+                .begin(BIG_LOCKS_CATEGORY, "ams_lock_held")
+                .emit();
     }
 
     /**
      * Emits a trace event indicating the end of the critical section protected by the AMS lock.
      */
     public static void traceAfterAmsUnlock() {
-        if (android.os.Flags.perfettoSdkTracingV3()) {
-            com.android.internal.dev.perfetto.sdk.PerfettoTrace.end(BIG_LOCKS_CATEGORY).emit();
-        }
+        com.android.internal.dev.perfetto.sdk.PerfettoTrace.end(BIG_LOCKS_CATEGORY).emit();
     }
 
     /**
      * Emits a trace event indicating the start of an attempt to acquire the process lock.
      */
     public static void traceBeforeProcLock() {
-        if (android.os.Flags.perfettoSdkTracingV3()) {
-            com.android.internal.dev.perfetto.sdk.PerfettoTrace.instant(BIG_LOCKS_CATEGORY,
-                    "proc_lock_acquire").emit();
-        }
+        com.android.internal.dev.perfetto.sdk.PerfettoTrace
+                .instant(BIG_LOCKS_CATEGORY, "proc_lock_acquire")
+                .emit();
     }
 
     /**
      * Emits a trace event indicating that the process lock has been acquired and is now held.
      */
     public static void traceAfterProcLock() {
-        if (android.os.Flags.perfettoSdkTracingV3()) {
-            com.android.internal.dev.perfetto.sdk.PerfettoTrace.begin(BIG_LOCKS_CATEGORY,
-                    "proc_lock_held").emit();
-        }
+        com.android.internal.dev.perfetto.sdk.PerfettoTrace
+                .begin(BIG_LOCKS_CATEGORY, "proc_lock_held")
+                .emit();
     }
 
     /**
      * Emits a trace event indicating the end of the critical section protected by the process lock.
      */
     public static void traceAfterProcUnlock() {
-        if (android.os.Flags.perfettoSdkTracingV3()) {
-            com.android.internal.dev.perfetto.sdk.PerfettoTrace.end(BIG_LOCKS_CATEGORY).emit();
-        }
+        com.android.internal.dev.perfetto.sdk.PerfettoTrace.end(BIG_LOCKS_CATEGORY).emit();
     }
 
     static void boostPriorityForProcLockedSection() {
@@ -1006,6 +1050,7 @@ public class ActivityManagerService extends IActivityManager.Stub
      * bad app behavior.
      */
     final ProcessStatsService mProcessStats;
+    final ProcStatsUpdater mProcStatsUpdater;
 
     /**
      * Non-persistent appId allowlist for background restrictions
@@ -1082,6 +1127,9 @@ public class ActivityManagerService extends IActivityManager.Stub
     @GuardedBy("sActiveProcessInfoSelfLocked")
     static final SparseArray<ProcessInfo> sActiveProcessInfoSelfLocked = new SparseArray<>();
 
+    /** Map of process ID to ProcessStateInfo (active and recently exited). */
+    final ProcessStateInfoMap mProcessStateInfoMap = new ProcessStateInfoMap();
+
     /**
      * All of the processes we currently have running organized by pid.
      * The keys are the pid running the application.
@@ -1134,8 +1182,11 @@ public class ActivityManagerService extends IActivityManager.Stub
      * method.
      */
     @GuardedBy("this")
-    void addPidLocked(ProcessRecord app) {
+    protected void addPidLocked(ProcessRecord app) {
         final int pid = app.getPid();
+        mProcessStateInfoMap.put(pid, new ProcessStateInfo(
+                app.uid, app.getSetAdj(), app.getSetProcState(),
+                app.mServices.hasForegroundServices(), app.getLastProcStateChangeTime()));
         synchronized (mPidsSelfLocked) {
             mPidsSelfLocked.doAddInternal(pid, app);
         }
@@ -1155,16 +1206,17 @@ public class ActivityManagerService extends IActivityManager.Stub
      * method.
      */
     @GuardedBy("this")
-    boolean removePidLocked(int pid, ProcessRecord app) {
+    protected boolean removePidLocked(int pid, ProcessRecord app) {
         final boolean removed;
         synchronized (mPidsSelfLocked) {
             removed = mPidsSelfLocked.doRemoveInternal(pid, app);
         }
         if (removed) {
+            mProcessStateInfoMap.remove(pid);
             synchronized (sActiveProcessInfoSelfLocked) {
                 sActiveProcessInfoSelfLocked.remove(pid);
             }
-            mAtmInternal.onProcessUnMapped(pid);
+            mAtmInternal.onProcessUnMapped(pid, app.getWindowProcessController());
         }
         return removed;
     }
@@ -1174,7 +1226,7 @@ public class ActivityManagerService extends IActivityManager.Stub
      * is the pid of the caller who requested it (we hold a death
      * link on it).
      */
-    abstract class ImportanceToken implements IBinder.DeathRecipient {
+    final class ImportanceToken implements IBinder.DeathRecipient {
         final int pid;
         final IBinder token;
         final String reason;
@@ -1200,9 +1252,31 @@ public class ActivityManagerService extends IActivityManager.Stub
             proto.write(ImportanceTokenProto.REASON, reason);
             proto.end(pToken);
         }
+
+        @Override
+        public void binderDied() {
+            synchronized (mGlobalLock) {
+                final ProcessRecord pr;
+                synchronized (mPidsSelfLocked) {
+                    ImportanceToken cur = mImportantProcesses.get(pid);
+                    if (cur != this) {
+                        return;
+                    }
+                    mImportantProcesses.remove(pid);
+                    pr = mPidsSelfLocked.get(pid);
+                    if (pr == null) {
+                        return;
+                    }
+                    mProcessStateController.setForcedToImportant(pr,
+                            /* forcedToImportant= */ false);
+                    clearProcessForegroundLocked(pr);
+                }
+                mProcessStateController.runUpdate(pr, OOM_ADJ_REASON_UI_VISIBILITY);
+            }
+        }
     }
     @GuardedBy("this")
-    final SparseArray<ImportanceToken> mImportantProcesses = new SparseArray<ImportanceToken>();
+    final SparseArray<ImportanceToken> mImportantProcesses = new SparseArray<>();
 
     /** The processes that are allowed to use SCHED_FIFO prorioty. */
     @GuardedBy("mProcLock")
@@ -1241,14 +1315,14 @@ public class ActivityManagerService extends IActivityManager.Stub
 
         @Override
         public void onActivityLaunched(long id, ComponentName name, int temperature,
-                String processName, int uid) {
+                String processName, int uid, @SourceType int sourceType, long sourceEventUptimeNs) {
             mAppProfiler.onActivityLaunched();
 
             final String packageName = name.getPackageName();
             synchronized (mGlobalLock) {
                 ProcessRecord record = getProcessRecordLocked(processName, uid);
                 mProcessList.getAppStartInfoTracker().onActivityLaunched(id, name, temperature,
-                        record);
+                        record, sourceType, sourceEventUptimeNs);
             }
 
             if (android.os.profiling.Flags.profilingTriggerColdStart()
@@ -1457,7 +1531,27 @@ public class ActivityManagerService extends IActivityManager.Stub
      */
     @CompositeRWLock({"this", "mProcLock"})
     final FgsTempAllowList<FgsTempAllowListItem> mFgsStartTempAllowList =
-            new FgsTempAllowList();
+            new FgsTempAllowList<>();
+
+    /**
+     * The temp-allowlist specifically for boot-completed broadcasts to avoid masking
+     * other specific temporary allowlist entries (e.g. incoming calls).
+     */
+    @CompositeRWLock({"this", "mProcLock"})
+    final FgsTempAllowList<FgsTempAllowListItem> mFgsBootCompletedStartTempAllowList =
+            new FgsTempAllowList<>();
+
+    /**
+     * Note: Other boot-related reason codes (such as REASON_PRE_BOOT_COMPLETED and
+     * REASON_LOCKED_BOOT_COMPLETED) are not separated here because
+     * {@link ActiveServices#shouldAllowBootCompletedStart} specifically restricts FGS types
+     * only when the reason is strictly {@link PowerExemptionManager#REASON_BOOT_COMPLETED}.
+     */
+    private static boolean isBootCompletedReason(
+            @PowerExemptionManager.ReasonCode int reasonCode) {
+        return Flags.fgsBootCompletedAllowlistSeparation()
+                && reasonCode == PowerExemptionManager.REASON_BOOT_COMPLETED;
+    }
 
     static final FgsTempAllowListItem FAKE_TEMP_ALLOW_LIST_ITEM = new FgsTempAllowListItem(
             Long.MAX_VALUE, REASON_SYSTEM_ALLOW_LISTED, "", INVALID_UID);
@@ -1589,6 +1683,12 @@ public class ActivityManagerService extends IActivityManager.Stub
     private boolean mOrigWaitForDebugger = false;
 
     @GuardedBy("this")
+    private int mDebugUid = Process.INVALID_UID;
+
+    @GuardedBy("this")
+    private int mOrigDebugUid = Process.INVALID_UID;
+
+    @GuardedBy("this")
     boolean mAlwaysFinishActivities = false;
 
     @GuardedBy("mProcLock")
@@ -1684,7 +1784,9 @@ public class ActivityManagerService extends IActivityManager.Stub
                 TAG, "Death received in " + this
                 + " for thread " + mAppThread.asBinder());
             synchronized (mGlobalLock) {
-                appDiedLocked(mApp, mPid, mAppThread, true, null);
+                appDiedLocked(mApp, mPid, mAppThread, true, null,
+                        ApplicationExitInfo.REASON_OTHER,
+                        ApplicationExitInfo.SUBREASON_UNKNOWN);
             }
         }
     }
@@ -1738,6 +1840,9 @@ public class ActivityManagerService extends IActivityManager.Stub
     static final int SERVICE_SHORT_FGS_ANR_TIMEOUT_WARNING_MSG = 87;
     static final int SERVICE_FOREGROUND_TIMEOUT_ANR_WARNING_MSG = 88;
 
+    static final int DISPATCH_PROCESS_STARTED_UI_MSG = 89;
+    static final int CLEANUP_EXITED_PROCESS_STATE_MSG = 90;
+
     static final int FIRST_BROADCAST_QUEUE_MSG = 200;
 
     /**
@@ -1758,7 +1863,9 @@ public class ActivityManagerService extends IActivityManager.Stub
     // Encapsulates the global setting "hidden_api_blacklist_exemptions"
     final HiddenApiSettings mHiddenApiBlacklist;
 
+    @Nullable
     final PlatformCompat mPlatformCompat;
+
 
     PackageManagerInternal mPackageManagerInt;
     PermissionManagerServiceInternal mPermissionManagerInt;
@@ -1817,10 +1924,14 @@ public class ActivityManagerService extends IActivityManager.Stub
     @Nullable
     volatile ActivityManagerInternal.VoiceInteractionManagerProvider
             mVoiceInteractionManagerProvider;
-
     final class UiHandler extends Handler {
         public UiHandler() {
             super(com.android.server.UiThread.get().getLooper(), null, true);
+        }
+
+        @VisibleForTesting
+        public UiHandler(Looper looper) {
+            super(looper, null, true);
         }
 
         @Override
@@ -1872,8 +1983,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                 } break;
                 case DISPATCH_PROCESSES_CHANGED_UI_MSG: {
                     mProcessList.dispatchProcessesChanged();
-                    break;
-                }
+                } break;
                 case DISPATCH_PROCESS_DIED_UI_MSG: {
                     if (false) { // DO NOT SUBMIT WITH TRUE
                         maybeTriggerWatchdog();
@@ -1881,8 +1991,23 @@ public class ActivityManagerService extends IActivityManager.Stub
                     final int pid = msg.arg1;
                     final int uid = msg.arg2;
                     mProcessList.dispatchProcessDied(pid, uid);
-                    break;
-                }
+                } break;
+                case DISPATCH_PROCESS_STARTED_UI_MSG: {
+                    final SomeArgs args = (SomeArgs) msg.obj;
+                    try {
+                        if (com.android.server.am.Flags.asyncProcessStartObserver()) {
+                            final String packageName = (String) args.arg1;
+                            final String processName = (String) args.arg2;
+                            final int pid = args.argi1;
+                            final int uid = args.argi2;
+                            final int packageUid = args.argi3;
+                            mProcessList.dispatchProcessStarted(pid, uid, packageUid, packageName,
+                                    processName);
+                        }
+                    } finally {
+                        args.recycle();
+                    }
+                } break;
                 case DISPATCH_OOM_ADJ_OBSERVER_MSG: {
                     dispatchOomAdjObserver((String) msg.obj);
                 } break;
@@ -1907,170 +2032,171 @@ public class ActivityManagerService extends IActivityManager.Stub
         @Override
         public void handleMessage(Message msg) {
             switch (msg.what) {
-            case GC_BACKGROUND_PROCESSES_MSG: {
-                synchronized (mGlobalLock) {
-                    mAppProfiler.performAppGcsIfAppropriateLocked();
-                }
-            } break;
-            case SERVICE_TIMEOUT_MSG: {
-                mServices.serviceTimeout((ProcessRecord) msg.obj);
-            } break;
-            case SERVICE_FOREGROUND_TIMEOUT_MSG: {
-                mServices.serviceForegroundTimeout((ServiceRecord) msg.obj);
-            } break;
-            case SERVICE_FOREGROUND_TIMEOUT_ANR_MSG: {
-                SomeArgs args = (SomeArgs) msg.obj;
-                mServices.serviceForegroundTimeoutANR((ProcessRecord) args.arg1,
-                        (TimeoutRecord) args.arg2);
-                args.recycle();
-            } break;
-            case SERVICE_FOREGROUND_TIMEOUT_ANR_WARNING_MSG: {
-                final SomeArgs args = (SomeArgs) msg.obj;
-                final ServiceRecord serviceRecord = (ServiceRecord) args.arg1;
-                final int anrId = args.argi1;
-                final long elapsedTimeMs = args.argl1;
-                args.recycle();
-                mServices.serviceForegroundAnrWarning(serviceRecord, anrId, elapsedTimeMs);
-            } break;
-            case SERVICE_TIMEOUT_WARNING_MSG: {
-                final SomeArgs args = (SomeArgs) msg.obj;
-                final ProcessRecord proc = (ProcessRecord) args.arg1;
-                final int anrId = args.argi1;
-                final long elapsedTimeMs = args.argl1;
-                args.recycle();
-                mServices.serviceTimeoutAnrWarning(proc, anrId, elapsedTimeMs);
-            } break;
-            case SERVICE_FOREGROUND_CRASH_MSG: {
-                SomeArgs args = (SomeArgs) msg.obj;
-                mServices.serviceForegroundCrash(
-                        (ProcessRecord) args.arg1,
-                        (String) args.arg2,
-                        (ComponentName) args.arg3);
-                args.recycle();
-            } break;
-            case UPDATE_TIME_ZONE: {
-                synchronized (mProcLock) {
-                    mProcessList.forEachLruProcessesLOSP(false, app -> {
-                        final IApplicationThread thread = app.getThread();
-                        if (thread != null) {
-                            try {
-                                thread.updateTimeZone();
-                            } catch (RemoteException ex) {
-                                Slog.w(TAG, "Failed to update time zone for: "
-                                        + app.info.processName);
-                            }
+                case GC_BACKGROUND_PROCESSES_MSG: {
+                    synchronized (mGlobalLock) {
+                        mAppProfiler.performAppGcsIfAppropriateLocked();
+                    }
+                } break;
+                case SERVICE_TIMEOUT_MSG: {
+                    mServices.serviceTimeout((ProcessRecord) msg.obj);
+                } break;
+                case SERVICE_FOREGROUND_TIMEOUT_MSG: {
+                    mServices.serviceForegroundTimeout((ServiceRecord) msg.obj);
+                } break;
+                case SERVICE_FOREGROUND_TIMEOUT_ANR_MSG: {
+                    SomeArgs args = (SomeArgs) msg.obj;
+                    mServices.serviceForegroundTimeoutANR((ProcessRecord) args.arg1,
+                            (TimeoutRecord) args.arg2);
+                    args.recycle();
+                } break;
+                case SERVICE_FOREGROUND_TIMEOUT_ANR_WARNING_MSG: {
+                    final SomeArgs args = (SomeArgs) msg.obj;
+                    final ServiceRecord serviceRecord = (ServiceRecord) args.arg1;
+                    final int anrId = args.argi1;
+                    final long elapsedTimeMs = args.argl1;
+                    args.recycle();
+                    mServices.serviceForegroundAnrWarning(serviceRecord, anrId, elapsedTimeMs);
+                } break;
+                case SERVICE_TIMEOUT_WARNING_MSG: {
+                    final SomeArgs args = (SomeArgs) msg.obj;
+                    final ProcessRecord proc = (ProcessRecord) args.arg1;
+                    final int anrId = args.argi1;
+                    final long elapsedTimeMs = args.argl1;
+                    args.recycle();
+                    mServices.serviceTimeoutAnrWarning(proc, anrId, elapsedTimeMs);
+                } break;
+                case SERVICE_FOREGROUND_CRASH_MSG: {
+                    SomeArgs args = (SomeArgs) msg.obj;
+                    mServices.serviceForegroundCrash(
+                            (ProcessRecord) args.arg1,
+                            (String) args.arg2,
+                            (ComponentName) args.arg3);
+                    args.recycle();
+                } break;
+                case CLEANUP_EXITED_PROCESS_STATE_MSG: {
+                    mProcessStateInfoMap.removeExpiredEntries();
+                } break;
+                case UPDATE_TIME_ZONE: {
+                    synchronized (mProcLock) {
+                        mProcessList.forEachLruProcessesLOSP(false, app -> {
+                            final IApplicationThread thread = app.getThread();
+                            if (thread != null) {
+                                try {
+                                    thread.updateTimeZone();
+                                } catch (RemoteException ex) {
+                                    Slog.w(TAG, "Failed to update time zone for: "
+                                            + app.info.processName);
+                                }
                             }
                         });
                     }
-            } break;
-            case CLEAR_DNS_CACHE_MSG: {
-                synchronized (mProcLock) {
-                    mProcessList.clearAllDnsCacheLOSP();
-                }
-            } break;
-            case UPDATE_HTTP_PROXY_MSG: {
-                mProcessList.setAllHttpProxy();
-            } break;
-            case PROC_START_TIMEOUT_MSG: {
-                ProcessRecord app = (ProcessRecord) msg.obj;
-                synchronized (mGlobalLock) {
-                    handleProcessStartOrKillTimeoutLocked(app, /* isKillTimeout */ false);
-                }
-            } break;
-            case CONTENT_PROVIDER_PUBLISH_TIMEOUT_MSG: {
-                ProcessRecord app = (ProcessRecord) msg.obj;
-                synchronized (mGlobalLock) {
-                    mCpHelper.processContentProviderPublishTimedOutLocked(app);
-                }
-            } break;
-            case KILL_APPLICATION_MSG: {
-                synchronized (mGlobalLock) {
-                    final int appId = msg.arg1;
-                    final int userId = msg.arg2;
-                    SomeArgs args = (SomeArgs) msg.obj;
-                    String pkg = (String) args.arg1;
-                    String reason = (String) args.arg2;
-                    int exitInfoReason = (int) args.arg3;
-                    args.recycle();
-                    forceStopPackageLocked(pkg, appId, false, false, true, false,
-                            false, false, userId, reason, exitInfoReason);
-                }
-            } break;
-
+                } break;
+                case CLEAR_DNS_CACHE_MSG: {
+                    synchronized (mProcLock) {
+                        mProcessList.clearAllDnsCacheLOSP();
+                    }
+                } break;
+                case UPDATE_HTTP_PROXY_MSG: {
+                    mProcessList.setAllHttpProxy();
+                } break;
+                case PROC_START_TIMEOUT_MSG: {
+                    ProcessRecord app = (ProcessRecord) msg.obj;
+                    synchronized (mGlobalLock) {
+                        handleProcessStartOrKillTimeoutLocked(app, /* isKillTimeout */ false);
+                    }
+                } break;
+                case CONTENT_PROVIDER_PUBLISH_TIMEOUT_MSG: {
+                    ProcessRecord app = (ProcessRecord) msg.obj;
+                    synchronized (mGlobalLock) {
+                        mCpHelper.processContentProviderPublishTimedOutLocked(app);
+                    }
+                } break;
+                case KILL_APPLICATION_MSG: {
+                    synchronized (mGlobalLock) {
+                        final int appId = msg.arg1;
+                        final int userId = msg.arg2;
+                        SomeArgs args = (SomeArgs) msg.obj;
+                        String pkg = (String) args.arg1;
+                        String reason = (String) args.arg2;
+                        int exitInfoReason = args.argi1;
+                        int exitInfoSubReason = args.argi2;
+                        args.recycle();
+                        forceStopPackageLocked(pkg, appId, false, false, true, false,
+                                false, false, userId, reason, exitInfoReason, exitInfoSubReason);
+                    }
+                } break;
                 case KILL_APP_ZYGOTE_MSG: {
                     synchronized (mGlobalLock) {
                         final AppZygote appZygote = (AppZygote) msg.obj;
                         mProcessList.killAppZygoteIfNeededLocked(appZygote, false /* force */);
                     }
                 } break;
-            case CHECK_EXCESSIVE_POWER_USE_MSG: {
-                checkExcessivePowerUsage();
-                removeMessages(CHECK_EXCESSIVE_POWER_USE_MSG);
-                Message nmsg = obtainMessage(CHECK_EXCESSIVE_POWER_USE_MSG);
-                sendMessageDelayed(nmsg, mConstants.POWER_CHECK_INTERVAL);
-            } break;
-            case REPORT_MEM_USAGE_MSG: {
-                final ArrayList<ProcessMemInfo> memInfos = (ArrayList<ProcessMemInfo>) msg.obj;
-                Thread thread = new Thread() {
-                    @Override public void run() {
-                        mAppProfiler.reportMemUsage(memInfos);
+                case CHECK_EXCESSIVE_POWER_USE_MSG: {
+                    checkExcessivePowerUsage();
+                    removeMessages(CHECK_EXCESSIVE_POWER_USE_MSG);
+                    Message nmsg = obtainMessage(CHECK_EXCESSIVE_POWER_USE_MSG);
+                    sendMessageDelayed(nmsg, mConstants.POWER_CHECK_INTERVAL);
+                } break;
+                case REPORT_MEM_USAGE_MSG: {
+                    final ArrayList<ProcessMemInfo> memInfos = (ArrayList<ProcessMemInfo>) msg.obj;
+                    Thread thread = new Thread() {
+                        @Override public void run() {
+                            mAppProfiler.reportMemUsage(memInfos);
+                        }
+                    };
+                    thread.start();
+                } break;
+                case UPDATE_TIME_PREFERENCE_MSG: {
+                    // The user's time format preference might have changed.
+                    // For convenience we re-use the Intent extra values.
+                    synchronized (mProcLock) {
+                        mProcessList.updateAllTimePrefsLOSP(msg.arg1);
                     }
-                };
-                thread.start();
-                break;
-            }
-            case UPDATE_TIME_PREFERENCE_MSG: {
-                // The user's time format preference might have changed.
-                // For convenience we re-use the Intent extra values.
-                synchronized (mProcLock) {
-                    mProcessList.updateAllTimePrefsLOSP(msg.arg1);
-                }
-                break;
-            }
-            case NOTIFY_CLEARTEXT_NETWORK_MSG: {
-                final int uid = msg.arg1;
-                final byte[] firstPacket = (byte[]) msg.obj;
+                } break;
+                case NOTIFY_CLEARTEXT_NETWORK_MSG: {
+                    final int uid = msg.arg1;
+                    final byte[] firstPacket = (byte[]) msg.obj;
 
-                synchronized (mProcLock) {
-                    synchronized (mPidsSelfLocked) {
-                        for (int i = 0; i < mPidsSelfLocked.size(); i++) {
-                            final ProcessRecord p = mPidsSelfLocked.valueAt(i);
-                            final IApplicationThread thread = p.getThread();
-                            if (p.uid == uid && thread != null) {
-                                try {
-                                    thread.notifyCleartextNetwork(firstPacket);
-                                } catch (RemoteException ignored) {
+                    synchronized (mProcLock) {
+                        synchronized (mPidsSelfLocked) {
+                            for (int i = 0; i < mPidsSelfLocked.size(); i++) {
+                                final ProcessRecord p = mPidsSelfLocked.valueAt(i);
+                                final IApplicationThread thread = p.getThread();
+                                if (p.uid == uid && thread != null) {
+                                    try {
+                                        thread.notifyCleartextNetwork(firstPacket);
+                                    } catch (RemoteException ignored) {
+                                    }
                                 }
                             }
                         }
                     }
-                }
-            } break;
-            case POST_DUMP_HEAP_NOTIFICATION_MSG: {
-                mAppProfiler.handlePostDumpHeapNotification();
-            } break;
-            case ABORT_DUMPHEAP_MSG: {
-                mAppProfiler.handleAbortDumpHeap((String) msg.obj);
-            } break;
-            case SHUTDOWN_UI_AUTOMATION_CONNECTION_MSG: {
-                IUiAutomationConnection connection = (IUiAutomationConnection) msg.obj;
-                try {
-                    connection.shutdown();
-                } catch (RemoteException e) {
-                    Slog.w(TAG, "Error shutting down UiAutomationConnection");
-                }
-                // Only a UiAutomation can set this flag and now that
-                // it is finished we make sure it is reset to its default.
-                mUserIsMonkey = false;
-            } break;
-            case IDLE_UIDS_MSG: {
-                idleUids();
-            } break;
-            case HANDLE_TRUST_STORAGE_UPDATE_MSG: {
-                synchronized (mProcLock) {
-                    mProcessList.handleAllTrustStorageUpdateLOSP();
-                }
-            } break;
+                } break;
+                case POST_DUMP_HEAP_NOTIFICATION_MSG: {
+                    mAppProfiler.handlePostDumpHeapNotification();
+                } break;
+                case ABORT_DUMPHEAP_MSG: {
+                    mAppProfiler.handleAbortDumpHeap((String) msg.obj);
+                } break;
+                case SHUTDOWN_UI_AUTOMATION_CONNECTION_MSG: {
+                    IUiAutomationConnection connection = (IUiAutomationConnection) msg.obj;
+                    try {
+                        connection.shutdown();
+                    } catch (RemoteException e) {
+                        Slog.w(TAG, "Error shutting down UiAutomationConnection");
+                    }
+                    // Only a UiAutomation can set this flag and now that
+                    // it is finished we make sure it is reset to its default.
+                    mUserIsMonkey = false;
+                } break;
+                case IDLE_UIDS_MSG: {
+                    idleUids();
+                } break;
+                case HANDLE_TRUST_STORAGE_UPDATE_MSG: {
+                    synchronized (mProcLock) {
+                        mProcessList.handleAllTrustStorageUpdateLOSP();
+                    }
+                } break;
                 case BINDER_HEAVYHITTER_AUTOSAMPLER_TIMEOUT_MSG: {
                     handleBinderHeavyHitterAutoSamplerTimeOut();
                 } break;
@@ -2129,24 +2255,25 @@ public class ActivityManagerService extends IActivityManager.Stub
             ServiceManager.addService(Context.ACTIVITY_SERVICE, this, /* allowIsolated= */ true,
                     DUMP_FLAG_PRIORITY_CRITICAL | DUMP_FLAG_PRIORITY_NORMAL | DUMP_FLAG_PROTO);
             ServiceManager.addService(ProcessStats.SERVICE_NAME, mProcessStats);
-            ServiceManager.addService("meminfo", new MemBinder(this), /* allowIsolated= */ false,
+            ServiceManager.addService("meminfo", new MemBinder(), /* allowIsolated= */ false,
                     DUMP_FLAG_PRIORITY_HIGH);
-            ServiceManager.addService("gfxinfo", new GraphicsBinder(this));
-            ServiceManager.addService("dbinfo", new DbBinder(this));
+            ServiceManager.addService("gfxinfo", new GraphicsBinder());
+            ServiceManager.addService("dbinfo", new DbBinder());
             mAppProfiler.setCpuInfoService();
-            ServiceManager.addService("permission", new PermissionController(this));
-            ServiceManager.addService("processinfo", new ProcessInfoService(this));
-            ServiceManager.addService("cacheinfo", new CacheBinder(this));
-            if (Flags.enableActivityManagerStructuredService()) {
-                ServiceManager.addService(
-                        "activity_structured",
-                        new ActivityManagerStructured(this),
-                        /* allowIsolated= */ true);
-            }
+            ServiceManager.addService("permission", new PermissionController());
+            ServiceManager.addService("processinfo", new ProcessInfoService());
+            ServiceManager.addService("cacheinfo", new CacheBinder());
+            ServiceManager.addService("activity_structured", new ActivityManagerStructured(this),
+                    /* allowIsolated= */ true);
+            ServiceManager.addService("memory_budget", mMemoryBudgetService,
+                    /* allowIsolated= */ true);
 
+            PackageManager.ApplicationInfoFlags flags =
+                    PackageManager.ApplicationInfoFlags.of(STOCK_PM_FLAGS | MATCH_SYSTEM_ONLY);
             ApplicationInfo info = mContext.getPackageManager().getApplicationInfo(
-                    "android", STOCK_PM_FLAGS | MATCH_SYSTEM_ONLY);
+                    "android", flags);
             mSystemThread.installSystemApplicationInfo(info, getClass().getClassLoader());
+            final IApplicationThread appThread = mSystemThread.getApplicationThread();
 
             synchronized (mGlobalLock) {
                 ProcessRecord app = mProcessList.newProcessRecordLocked(info, info.processName,
@@ -2157,10 +2284,12 @@ public class ActivityManagerService extends IActivityManager.Stub
                         null,
                         new HostingRecord(HostingRecord.HOSTING_TYPE_SYSTEM));
                 app.setPersistent(true);
-                app.setPid(MY_PID);
-                mProcessStateController.setMaxAdj(app, SYSTEM_ADJ);
-                app.makeActive(new ApplicationThreadDeferred(mSystemThread.getApplicationThread()),
-                        mProcessStats);
+                synchronized (mProcLock) {
+                    app.setPid(MY_PID);
+                    mProcessStateController.setMaxAdj(app, SYSTEM_ADJ);
+                    app.makeActive(new ApplicationThreadDeferred(appThread),
+                            mProcessStats);
+                }
                 app.mProfile.addHostingComponentType(HOSTING_COMPONENT_TYPE_SYSTEM);
                 addPidLocked(app);
                 updateLruProcessLocked(app, false, null);
@@ -2184,6 +2313,28 @@ public class ActivityManagerService extends IActivityManager.Stub
                         }
                     }
                 });
+
+        if (Flags.killOnUsageStatsPermissionRevocation()) {
+            mAppOpsService.startWatchingMode(AppOpsManager.OP_GET_USAGE_STATS, null,
+                    new IAppOpsCallback.Stub() {
+                        @Override public void opChanged(int op, int uid, String packageName,
+                                String persistentDeviceId) {
+                            if (op == AppOpsManager.OP_GET_USAGE_STATS && uid >= 0
+                                    // Ensure system core components cannot be killed.
+                                    && !UserHandle.isCore(uid)
+                                    // Ensure instrumented test runners cannot be killed.
+                                    && mInternal.getInstrumentationSourceUid(uid) == INVALID_UID) {
+                                if (mUidObserverController.hasUidObservers(uid)
+                                        && !hasUsageStatsPermission(packageName, uid,
+                                                /* callingUid= */ -1, /* noteOperation= */ false)) {
+                                    killUidForPermissionChange(UserHandle.getAppId(uid),
+                                            UserHandle.getUserId(uid),
+                                            "usage stats permission revoked");
+                                }
+                            }
+                        }
+                    });
+        }
 
         final int[] cameraOp = {AppOpsManager.OP_CAMERA};
         mAppOpsService.startWatchingActive(cameraOp, new IAppOpsActiveCallback.Stub() {
@@ -2279,101 +2430,58 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
     }
 
-    static class MemBinder extends Binder {
-        ActivityManagerService mActivityManagerService;
+    /** Helper Binder implementation for dumping "meminfo" service statistics. */
+    private final class MemBinder extends Binder {
         private final PriorityDump.PriorityDumper mPriorityDumper =
                 new PriorityDump.PriorityDumper() {
-            @Override
-            public void dumpHigh(FileDescriptor fd, PrintWriter pw, String[] args,
-                    boolean asProto) {
-                dump(fd, pw, new String[] {"-a"}, asProto);
-            }
+                    @Override
+                    public void dumpHigh(FileDescriptor fd, PrintWriter pw, String[] args,
+                            boolean asProto) {
+                        dump(fd, pw, new String[] {"-a"}, asProto);
+                    }
 
-            @Override
-            public void dump(FileDescriptor fd, PrintWriter pw, String[] args, boolean asProto) {
-                mActivityManagerService.dumpApplicationMemoryUsage(
-                        fd, pw, "  ", args, false, null, asProto);
-            }
-        };
-
-        MemBinder(ActivityManagerService activityManagerService) {
-            mActivityManagerService = activityManagerService;
-        }
+                    @Override
+                    public void dump(FileDescriptor fd, PrintWriter pw, String[] args,
+                            boolean asProto) {
+                        dumpApplicationMemoryUsage(fd, pw, "  ", args, /* brief= */ false,
+                                /* categoryPw= */ null, asProto);
+                    }
+                };
 
         @Override
         protected void dump(FileDescriptor fd, PrintWriter pw, String[] args) {
-            try {
-                mActivityManagerService.mCachedAppOptimizer.enableFreezer(false);
-
-                if (!DumpUtils.checkDumpAndUsageStatsPermission(mActivityManagerService.mContext,
-                        "meminfo", pw)) return;
+            if (DumpUtils.checkDumpAndUsageStatsPermission(mContext, "meminfo", pw)) {
                 PriorityDump.dump(mPriorityDumper, fd, pw, args);
-            } finally {
-                mActivityManagerService.mCachedAppOptimizer.enableFreezer(true);
             }
         }
     }
 
-    static class GraphicsBinder extends Binder {
-        ActivityManagerService mActivityManagerService;
-        GraphicsBinder(ActivityManagerService activityManagerService) {
-            mActivityManagerService = activityManagerService;
-        }
-
+    /** Helper Binder implementation for dumping "gfxinfo" service statistics. */
+    private final class GraphicsBinder extends Binder {
         @Override
         protected void dump(FileDescriptor fd, PrintWriter pw, String[] args) {
-            try {
-                mActivityManagerService.mCachedAppOptimizer.enableFreezer(false);
-
-                if (!DumpUtils.checkDumpAndUsageStatsPermission(mActivityManagerService.mContext,
-                        "gfxinfo", pw)) return;
-                mActivityManagerService.dumpGraphicsHardwareUsage(fd, pw, args);
-            } finally {
-                mActivityManagerService.mCachedAppOptimizer.enableFreezer(true);
+            if (DumpUtils.checkDumpAndUsageStatsPermission(mContext, "gfxinfo", pw)) {
+                dumpGraphicsHardwareUsage(fd, pw, args);
             }
         }
     }
 
-    static class DbBinder extends Binder {
-        ActivityManagerService mActivityManagerService;
-        DbBinder(ActivityManagerService activityManagerService) {
-            mActivityManagerService = activityManagerService;
-        }
-
+    /** Helper Binder implementation for dumping "dbinfo" service statistics. */
+    private final class DbBinder extends Binder {
         @Override
         protected void dump(FileDescriptor fd, PrintWriter pw, String[] args) {
-            try {
-                mActivityManagerService.mCachedAppOptimizer.enableFreezer(false);
-
-                if (!DumpUtils.checkDumpAndUsageStatsPermission(mActivityManagerService.mContext,
-                        "dbinfo", pw)) return;
-                mActivityManagerService.dumpDbInfo(fd, pw, args);
-            } finally {
-                mActivityManagerService.mCachedAppOptimizer.enableFreezer(true);
+            if (DumpUtils.checkDumpAndUsageStatsPermission(mContext, "dbinfo", pw)) {
+                dumpDbInfo(fd, pw, args);
             }
         }
     }
 
-    static class CacheBinder extends Binder {
-        ActivityManagerService mActivityManagerService;
-
-        CacheBinder(ActivityManagerService activityManagerService) {
-            mActivityManagerService = activityManagerService;
-        }
-
+    /** Helper Binder implementation for dumping "cacheinfo" service statistics. */
+    private final class CacheBinder extends Binder {
         @Override
         protected void dump(FileDescriptor fd, PrintWriter pw, String[] args) {
-            try {
-                mActivityManagerService.mCachedAppOptimizer.enableFreezer(false);
-
-                if (!DumpUtils.checkDumpAndUsageStatsPermission(mActivityManagerService.mContext,
-                        "cacheinfo", pw)) {
-                    return;
-                }
-
-                mActivityManagerService.dumpBinderCacheContents(fd, pw, args);
-            } finally {
-                mActivityManagerService.mCachedAppOptimizer.enableFreezer(true);
+            if (DumpUtils.checkDumpAndUsageStatsPermission(mContext, "cacheinfo", pw)) {
+                dumpBinderCacheContents(fd, pw, args);
             }
         }
     }
@@ -2587,6 +2695,7 @@ public class ActivityManagerService extends IActivityManager.Stub
         mBatteryStatsService = mInjector.getBatteryStatsService();
         mHandler = new MainHandler(handlerThread.getLooper());
         mHandlerThread = handlerThread;
+        mProcessStateInfoMap.setHandler(mHandler);
         mConstants = new ActivityManagerConstants(mContext, this, mHandler);
         final OomAdjuster.Constants oomConstants = mConstants.createOomConstants();
         final ActiveUids activeUids = new ActiveUids(null);
@@ -2597,19 +2706,23 @@ public class ActivityManagerService extends IActivityManager.Stub
         mPhantomProcessList = new PhantomProcessList(this);
 
         mCachedAppOptimizer = new CachedAppOptimizer(this);
+        mProcessStats = new ProcessStatsService(this, mContext.getCacheDir());
+        mProcStatsUpdater = new ProcStatsUpdaterImpl(mProcessStats);
         mProcessStateController = new ProcessStateController
                 .Builder(mProcessList, activeUids, oomConstants, new OomAdjusterCallback())
                 .setHandlerThread(handlerThread)
+                .setProcStatsUpdater(mProcStatsUpdater)
                 .setHostingTypeProvider(this)
                 .build();
         mOomAdjuster = mProcessStateController.getOomAdjuster();
 
         mIntentFirewall = injector.getIntentFirewall();
-        mProcessStats = new ProcessStatsService(this, mContext.getCacheDir());
-        mCpHelper = new ContentProviderHelper(this, false);
+        // Set createProviderMap to true to allow test environments to invoke
+        // ContentProviderHelper methods without crashing.
+        mCpHelper = new ContentProviderHelper(this, true /* createProviderMap */);
         mServices = mInjector.getActiveServices(this);
         mSystemThread = null;
-        mUiHandler = injector.getUiHandler(null /* service */);
+        mUiHandler = injector.getUiHandler(this);
         mUidObserverController = new UidObserverController(mUiHandler);
         mUserController = userController == null ? new UserController(this) : userController;
         mInjector.mUserController = mUserController;
@@ -2632,7 +2745,9 @@ public class ActivityManagerService extends IActivityManager.Stub
         mComponentAliasResolver = new ComponentAliasResolver(this);
         mApplicationSharedMemoryReadOnlyFd = null;
         sCreatorTokenCacheCleaner = new Handler(mHandlerThread.getLooper());
-        mMemoryLimiter = MemoryLimiter.getDefaultMemoryLimiter(mContext);
+        mTimeoutRecordTracker = new TimeoutRecordTracker();
+        mMemoryLimiter = MemoryLimiter.getDefaultMemoryLimiter(mContext, this);
+        mMemoryBudgetService = new MemoryBudgetService(mMemoryLimiter);
     }
 
     // Note: This method is invoked on the main thread but may need to attach various
@@ -2653,6 +2768,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                 THREAD_PRIORITY_FOREGROUND, false /*allowIo*/);
         mHandlerThread.start();
         mHandler = new MainHandler(mHandlerThread.getLooper());
+        mProcessStateInfoMap.setHandler(mHandler);
         mUiHandler = mInjector.getUiHandler(this);
 
         mProcStartHandlerThread = new ServiceThread(TAG + ":procStart",
@@ -2672,11 +2788,16 @@ public class ActivityManagerService extends IActivityManager.Stub
                 new LowMemDetector(this));
         mPhantomProcessList = new PhantomProcessList(this);
         final Looper activityTaskLooper = DisplayThread.get().getLooper();
+        final File systemDir = SystemServiceManager.ensureSystemDir();
+        mProcessStats = new ProcessStatsService(this, new File(systemDir, "procstats"));
+        mProcStatsUpdater = new ProcStatsUpdaterImpl(mProcessStats);
+
         mCachedAppOptimizer = new CachedAppOptimizer(this);
         mProcessStateController = new ProcessStateController
                 .Builder(mProcessList, activeUids, oomConstants, new OomAdjusterCallback())
                 .setLockObject(this)
                 .setProcLockObject(this.mProcLock)
+                .setProcStatsUpdater(mProcStatsUpdater)
                 .setTopProcessChangeCallback(this::updateTopAppListeners)
                 .setProcessLruUpdater(mProcessList)
                 .setHostingTypeProvider(this)
@@ -2693,15 +2814,11 @@ public class ActivityManagerService extends IActivityManager.Stub
         mAppErrors = new AppErrors(mUiContext, this, mPackageWatchdog);
         mUidObserverController = new UidObserverController(mUiHandler);
 
-        final File systemDir = SystemServiceManager.ensureSystemDir();
-
         // TODO: Move creation of battery stats service outside of activity manager service.
         mBatteryStatsService = BatteryStatsService.create(systemContext, systemDir,
                 BackgroundThread.getHandler(), this);
         mOnBattery = DEBUG_POWER ? true
                 : mBatteryStatsService.getActiveStatistics().getIsOnBattery();
-
-        mProcessStats = new ProcessStatsService(this, new File(systemDir, "procstats"));
 
         mAppOpsService = mInjector.getAppOpsService(mHandler);
 
@@ -2715,7 +2832,8 @@ public class ActivityManagerService extends IActivityManager.Stub
 
         mAppRestrictionController = new AppRestrictionController(mContext, this);
 
-        mMemoryLimiter = MemoryLimiter.getDefaultMemoryLimiter(mContext);
+        mMemoryLimiter = MemoryLimiter.getDefaultMemoryLimiter(mContext, this);
+        mMemoryBudgetService = new MemoryBudgetService(mMemoryLimiter);
 
         mUseFifoUiScheduling = SystemProperties.getInt("sys.use_fifo_ui", 0) != 0;
 
@@ -2749,7 +2867,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                 (android.security.Flags.appLockApis() && android.security.Flags.appLockCore())
                         ? new AppLockLocalService(this) : null;
         mPendingStartActivityUids = new PendingStartActivityUids();
-        mTraceErrorLogger = new TraceErrorLogger();
+        mTimeoutRecordTracker = new TimeoutRecordTracker();
         mComponentAliasResolver = new ComponentAliasResolver(this);
         sCreatorTokenCacheCleaner = new Handler(mHandlerThread.getLooper());
 
@@ -2790,8 +2908,9 @@ public class ActivityManagerService extends IActivityManager.Stub
     /**
      * Return a new limiter from the controller.
      */
-    MemoryLimiter.Limiter newMemoryLimiter() {
-        return mMemoryLimiter.newLimiter();
+    @NonNull
+    protected MemoryLimiter.Limiter newMemoryLimiter(@NonNull MemoryLimiter.LimiterArgs args) {
+        return mMemoryLimiter.newLimiter(args);
     }
 
     /**
@@ -2821,9 +2940,7 @@ public class ActivityManagerService extends IActivityManager.Stub
     public void initPowerManagement() {
         mActivityTaskManager.onInitPowerManagement();
         mBatteryStatsService.initPowerManagement();
-        mPowerManagerBatch =
-                LocalServices.getService(PowerManagerInternal.class)
-                        .getBatchProxy(mHandlerThread.getLooper());
+        mPowerManagerBatch = LocalServices.getService(PowerManagerInternal.class).getBatchProxy();
     }
 
     /**
@@ -2867,18 +2984,63 @@ public class ActivityManagerService extends IActivityManager.Stub
      */
     boolean validateAssociationAllowedLocked(String pkg1, int uid1,
             String pkg2, int uid2, @AssociationType int associationType, @Nullable Bundle extras) {
+        long startTimeNanos = SystemClock.elapsedRealtimeNanos();
+        boolean isCallerOrTargetPcc = Process.isPrivateComputeCoreUid(uid1)
+                || Process.isPrivateComputeCoreUid(uid2);
 
-        // Enforce system-level rules
-        if (!validateAssociationAllowedPerSystemLocked(
-                pkg1, uid1, pkg2, uid2, associationType, extras)) {
-            return false;
-        }
+        boolean appManifestAssociationChecked = false;
+        boolean isAssociationAllowed = false;
+        int systemAssociationDecisionReason =
+                PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN;
+        int manifestAssociationDecisionReason =
+                PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN;
+        try {
+            // Enforce system-level rules
+            int systemAssociationDecision = validateAssociationAllowedPerSystemLocked(
+                    pkg1, uid1, pkg2, uid2, associationType, extras);
+            isAssociationAllowed =
+                    PrivateComputeStatsLogUtil.isAssociationAllowed(systemAssociationDecision);
+            systemAssociationDecisionReason =
+                    PrivateComputeStatsLogUtil.getAssociationDecisionReason(
+                            systemAssociationDecision);
+            if (!isAssociationAllowed) {
+                return false;
+            } else if (systemAssociationDecisionReason
+                    != PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN) {
+                PrivateComputeStatsLogUtil.logPccAssociationAllowType(
+                        PCC_ASSOCIATION_ALLOW_TYPE_REPORTED__ALLOW_TYPE__ALLOWED_BY_RULES
+                );
+            }
 
-        // Enforce app-defined manifest policies
-        if (android.app.privatecompute.flags.Flags.enableAllowComponentAccess()
-                && !validateAssociationAllowedPerAppManifestLocked(pkg1, uid1, pkg2, uid2)) {
-            Slog.w(TAG, "Association denied by app manifest policy: " + pkg1 + " -> " + pkg2);
-            return false;
+            // Enforce app-defined manifest policies
+            appManifestAssociationChecked = true;
+            int manifestAssociationDecision =
+                    validateAssociationAllowedPerAppManifestLocked(pkg1, uid1, pkg2, uid2,
+                            startTimeNanos, isCallerOrTargetPcc);
+            isAssociationAllowed =
+                    PrivateComputeStatsLogUtil.isAssociationAllowed(
+                            manifestAssociationDecision);
+            manifestAssociationDecisionReason =
+                    PrivateComputeStatsLogUtil.getAssociationDecisionReason(
+                            manifestAssociationDecision);
+
+            if (!isAssociationAllowed) {
+                Slog.w(TAG,
+                        "Association denied by app manifest policy: " + pkg1 + " -> " + pkg2);
+                return false;
+            }
+        } finally {
+            if (isCallerOrTargetPcc) {
+                PrivateComputeStatsLogUtil.logPccAssociationDecision(
+                        isAssociationAllowed ?
+                                PCC_ASSOCIATION_DECISION_REPORTED__ASSOCIATION_OUTCOME__ALLOWED :
+                                PCC_ASSOCIATION_DECISION_REPORTED__ASSOCIATION_OUTCOME__DISALLOWED,
+                        systemAssociationDecisionReason,
+                        manifestAssociationDecisionReason,
+                        SystemClock.elapsedRealtimeNanos() - startTimeNanos,
+                        appManifestAssociationChecked
+                );
+            }
         }
 
         return true;
@@ -2886,27 +3048,30 @@ public class ActivityManagerService extends IActivityManager.Stub
 
     /**
      * Validates the association against system-level security rules.
-     * Returns true if the package {@code pkg1} running under user handle {@code uid1} is
-     * allowed association with the package {@code pkg2} running under user handle {@code uid2}.
+     * @return An encoded primitive integer containing both the boolean decision indicating
+     *         whether the package {@code pkg1} running under user handle {@code uid1} is
+     *         allowed association with the package {@code pkg2} running under user handle
+     *         {@code uid2}, and the integer {@code ASSOCIATION_TYPE} reason for telemetry logging.
+     *         The caller can decode the boolean decision and the reason using helper methods in
+     *         {@link PrivateComputeStatsLogUtil}.
      * <p> If either of the packages are running as  part of the core system, then the
      * association is implicitly allowed.
      * <p> {@code extras} are checked for some associations to enforce one-way data flow into the
      * PCC sandbox.
      */
-    boolean validateAssociationAllowedPerSystemLocked(String pkg1, int uid1, String pkg2, int uid2,
-            @AssociationType int associationType, @Nullable Bundle extras) {
-        final boolean isPccFrameworkSupportEnabled = enablePccFrameworkSupport();
-        if (isPccFrameworkSupportEnabled) {
-            Trace.traceBegin(Trace.TRACE_TAG_ACTIVITY_MANAGER, "validateAssociationAllowedLocked");
-        }
+    int validateAssociationAllowedPerSystemLocked(String pkg1, int uid1,
+            String pkg2, int uid2, @AssociationType int associationType, @Nullable Bundle extras) {
+        Trace.traceBegin(Trace.TRACE_TAG_ACTIVITY_MANAGER, "validateAssociationAllowedLocked");
         try {
             boolean callerOrTargetIsPcc = false;
-            if (isPccFrameworkSupportEnabled) {
-                callerOrTargetIsPcc = Process.isPrivateComputeCoreUid(uid1)
-                        || Process.isPrivateComputeCoreUid(uid2);
-                if (callerOrTargetIsPcc && validateAssociationAllowedForPccLocked(
-                        uid1, pkg1, uid2, pkg2, associationType, extras)) {
-                    return true;
+            callerOrTargetIsPcc = Process.isPrivateComputeCoreUid(uid1)
+                    || Process.isPrivateComputeCoreUid(uid2);
+            if (callerOrTargetIsPcc) {
+                int associationDecision =
+                        validateAssociationAllowedForPccLocked(
+                                uid1, pkg1, uid2, pkg2, associationType, extras);
+                if (PrivateComputeStatsLogUtil.isAssociationAllowed(associationDecision)) {
+                    return associationDecision;
                 }
             }
 
@@ -2914,9 +3079,27 @@ public class ActivityManagerService extends IActivityManager.Stub
             // Interactions with the system uid are always allowed, since that is the core system
             // that everyone needs to be able to interact with. Also allow reflexive associations
             // within the same uid.
-            if (uid1 == uid2 || UserHandle.getAppId(uid1) == SYSTEM_UID
-                    || UserHandle.getAppId(uid2) == SYSTEM_UID) {
-                return true;
+            if (uid1 == uid2) {
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        callerOrTargetIsPcc
+                                ? PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__SAME_UID
+                                : PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN,
+                        true);
+
+            } else if (UserHandle.getAppId(uid1) == SYSTEM_UID) {
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        callerOrTargetIsPcc
+                                ?
+                                PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__ASSOCIATION_FROM_SYSTEM_UID
+                                : PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN,
+                        true);
+            } else if (UserHandle.getAppId(uid2) == SYSTEM_UID) {
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        callerOrTargetIsPcc
+                                ?
+                                PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__ASSOCIATION_WITH_SYSTEM_UID
+                                : PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN,
+                        true);
             }
 
             // Check for association on both source and target packages.
@@ -2925,58 +3108,77 @@ public class ActivityManagerService extends IActivityManager.Stub
 
             // TODO(b/496974676): Extract sysconfig allow association checks into a common method
             // and reuse in isPccAssociationAllowedBySysConfig()
-            if (isPccFrameworkSupportEnabled && callerOrTargetIsPcc) {
+            if (callerOrTargetIsPcc) {
                 // Framework requires explicit allow associations in sysconfig from PCC
                 // with non-PCC packages.
                 if (associationsOfPkg1 == null && associationsOfPkg2 == null) {
-                    return false;
+                    return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                            PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__PACKAGE_ALLOW_ASSOCIATION_ABSENT,
+                            false);
                 }
             }
 
             if (associationsOfPkg1 != null
                     && !associationsOfPkg1.isPackageAssociationAllowed(pkg2)) {
-                return false;
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        callerOrTargetIsPcc
+                                ?
+                                PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__NOT_PERMITTED_BY_ALLOW_ASSOCIATION
+                                : PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN,
+                        false);
             }
 
             if (associationsOfPkg2 != null
                     && !associationsOfPkg2.isPackageAssociationAllowed(pkg1)) {
-                return false;
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        callerOrTargetIsPcc
+                                ?
+                                PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__NOT_PERMITTED_BY_ALLOW_ASSOCIATION
+                                : PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN,
+                        false);
+            }
+
+            if (callerOrTargetIsPcc) {
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__PERMITTED_BY_ALLOW_ASSOCIATION,
+                        true);
             }
 
             // For non-PCC: If no explicit associations are provided in the manifest at this
             // stage, then the app is allowed associations with any package.
-            return true;
+            return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                    PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN,
+                    true);
         } finally {
-            if (isPccFrameworkSupportEnabled) {
-                Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
-            }
+            Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
         }
     }
 
     /**
-     * Returns true if the package {@code callerPackage} running under user
+     * Validates if the package {@code callerPackage} running under user
      * handle {@code callerUid} is allowed association with the package
      * {@code targetPackage} running under user handle {@code targetUid}.
+     *
+     * @return An encoded primitive integer containing both the boolean decision and the
+     *         integer {@code ASSOCIATION_TYPE} reason for telemetry logging.
+     *         The caller can decode the boolean decision and the reason using helper methods in
+     *         {@link PrivateComputeStatsLogUtil}.
      */
-    boolean validateAssociationAllowedForPccLocked(
+    int validateAssociationAllowedForPccLocked(
             int callerUid, String callerPackage, int targetUid, String targetPackage,
             @AssociationType int associationType, Bundle extras) {
-        final boolean isPccFrameworkSupportEnabled = enablePccFrameworkSupport();
-        if (isPccFrameworkSupportEnabled) {
-            Trace.traceBegin(Trace.TRACE_TAG_ACTIVITY_MANAGER, "validateAssociationAllowedForPcc");
-        }
+        Trace.traceBegin(Trace.TRACE_TAG_ACTIVITY_MANAGER, "validateAssociationAllowedForPcc");
         try {
             final PccSandboxManagerInternal pccSandboxManagerInternal =
                     LocalServices.getService(PccSandboxManagerInternal.class);
             if (pccSandboxManagerInternal == null) {
-                return false;
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        PCC_ASSOCIATION_DECISION_REPORTED__SYSTEM_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN, false);
             }
             return pccSandboxManagerInternal.validateAssociationAllowed(
                     callerUid, callerPackage, targetUid, targetPackage, associationType, extras);
         } finally {
-            if (isPccFrameworkSupportEnabled) {
-                Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
-            }
+            Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
         }
     }
 
@@ -3098,12 +3300,9 @@ public class ActivityManagerService extends IActivityManager.Stub
      * <li>If the target is a <b>non-preinstalled package</b>, association with it is denied.</li>
      * </ul>
      */
-    private boolean isComponentAccessAllowedByPolicyLocked(
+    @ComponentAccessResult
+    private int isComponentAccessAllowedByPolicyLocked(
             String policyOwnerPkg, int policyOwnerUid, String candidatePkg, int candidateUid) {
-
-        if (!android.app.privatecompute.flags.Flags.enableAllowComponentAccess()) {
-            return true;
-        }
 
         PackageManagerInternal packageManagerInternal = getPackageManagerInternal();
         int userId = UserHandle.getUserId(policyOwnerUid);
@@ -3113,7 +3312,7 @@ public class ActivityManagerService extends IActivityManager.Stub
 
         // If no policy is defined, access is allowed by default.
         if (policy == null) {
-            return true;
+            return COMPONENT_ACCESS_NO_POLICY;
         }
 
         // Policy exists. Fetch candidate details to verify signing.
@@ -3121,7 +3320,7 @@ public class ActivityManagerService extends IActivityManager.Stub
         if (candidateInfo == null) {
             Slog.w(TAG, "Access denied: " + policyOwnerPkg + " blocks " + candidatePkg
                     + " (" + candidateUid + "): package not found");
-            return false;
+            return COMPONENT_ACCESS_DENIED;
         }
 
         final List<String> expectedDigests = new ArrayList<>();
@@ -3136,7 +3335,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                     if (candidateInfo
                             .getSigningDetails()
                             .hasSha256Certificate(rule.getCertificateDigest())) {
-                        return true;
+                        return COMPONENT_ACCESS_ALLOWED;
                     }
                     expectedDigests.add(
                             HexDump.toHexString(rule.getCertificateDigest()).toUpperCase());
@@ -3148,7 +3347,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                             && (appInfo.flags & (ApplicationInfo.FLAG_SYSTEM
                             | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
                     if (isSystem) {
-                        return true;
+                        return COMPONENT_ACCESS_ALLOWED;
                     }
                 }
             }
@@ -3156,7 +3355,7 @@ public class ActivityManagerService extends IActivityManager.Stub
 
         logAssociationDenialLocked(policyOwnerPkg, candidatePkg, candidateUid,
                 packageFoundInPolicy, expectedDigests, candidateInfo.getSigningDetails());
-        return false;
+        return COMPONENT_ACCESS_DENIED;
     }
 
     private void logAssociationDenialLocked(
@@ -3204,15 +3403,20 @@ public class ActivityManagerService extends IActivityManager.Stub
      * has added the tag in the manifest, it must explicitly allow the other.
      * If the calling package OR the target package is the System UID, this check is bypassed.
      * The System is implicitly trusted to access apps and to be accessed by apps.
+     *
+     * @return An encoded primitive integer containing both the boolean decision indicating whether
+     *         the association is allowed, and the integer {@code ASSOCIATION_TYPE} reason for
+     *         telemetry logging.
+     *         The caller can decode the boolean decision and the reason using helper methods in
+     *         {@link PrivateComputeStatsLogUtil}.
      */
-    private boolean validateAssociationAllowedPerAppManifestLocked(
-            String sourcePkg, int sourceUid, String targetPkg, int targetUid) {
-        if (!android.app.privatecompute.flags.Flags.enableAllowComponentAccess()) {
-            return true;
-        }
+    private int validateAssociationAllowedPerAppManifestLocked(String sourcePkg, int sourceUid,
+            String targetPkg, int targetUid, long startTimeNanos, boolean isCallerOrTargetPcc) {
         Trace.traceBegin(
                 Trace.TRACE_TAG_ACTIVITY_MANAGER,
                 "validateAssociationAllowedPerAppManifestLocked");
+
+        boolean hasPolicy = false;
         try {
             if (sourcePkg == null || targetPkg == null) {
                 if (!UserHandle.isCore(sourceUid) && !UserHandle.isCore(targetUid)) {
@@ -3220,33 +3424,95 @@ public class ActivityManagerService extends IActivityManager.Stub
                                     + "SourceUid: " + sourceUid + ", SourcePkg: " + sourcePkg
                                     + ", TargetUid: " + targetUid + ", TargetPkg: " + targetPkg);
                 }
-                return true;
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN,
+                        true);
             }
+
             // Always allow self-communication.
-            if (sourceUid == targetUid || sourcePkg.equals(targetPkg)) {
-                return true;
+            if (sourceUid == targetUid) {
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        isCallerOrTargetPcc
+                                ? PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__SAME_UID
+                                : PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN,
+                        true);
+            } else if (sourcePkg.equals(targetPkg)) {
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        isCallerOrTargetPcc
+                                ? PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__SELF_ASSOCIATION
+                                : PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN,
+                        true);
             }
+
             // All system associations are allowed.
             if (UserHandle.getAppId(sourceUid) == Process.SYSTEM_UID
                     || UserHandle.getAppId(targetUid) == Process.SYSTEM_UID) {
-                return true;
+                if (isCallerOrTargetPcc && UserHandle.getAppId(sourceUid) == Process.SYSTEM_UID) {
+                    return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                            PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__ASSOCIATION_FROM_SYSTEM_UID,
+                            true);
+                } else if (isCallerOrTargetPcc
+                        && UserHandle.getAppId(targetUid) == Process.SYSTEM_UID) {
+                    return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                            PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__ASSOCIATION_WITH_SYSTEM_UID,
+                            true);
+                }
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN,
+                        true);
             }
 
             // Egress: Source must allow Target.
-            if (!isComponentAccessAllowedByPolicyLocked(
-                    sourcePkg, sourceUid, targetPkg, targetUid)) {
-                return false;
+            @ComponentAccessResult int egressComponentAccessResult =
+                    isComponentAccessAllowedByPolicyLocked(sourcePkg, sourceUid, targetPkg,
+                            targetUid);
+            if (egressComponentAccessResult == COMPONENT_ACCESS_DENIED) {
+                hasPolicy = true;
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        isCallerOrTargetPcc
+                                ?
+                                PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__NOT_PERMITTED_PER_ALLOW_COMPONENT_ACCESS
+                                : PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN,
+                        false);
             }
 
             // Ingress: Target must allow Source.
-            if (!isComponentAccessAllowedByPolicyLocked(
-                    targetPkg, targetUid, sourcePkg, sourceUid)) {
-                return false;
+            @ComponentAccessResult int ingressComponentAccessResult =
+                    isComponentAccessAllowedByPolicyLocked(targetPkg, targetUid, sourcePkg,
+                            sourceUid);
+            if (ingressComponentAccessResult == COMPONENT_ACCESS_DENIED) {
+                hasPolicy = true;
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        isCallerOrTargetPcc
+                                ?
+                                PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__NOT_PERMITTED_PER_ALLOW_COMPONENT_ACCESS
+                                : PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN,
+                        false);
             }
 
-            return true;
+            hasPolicy = (egressComponentAccessResult != COMPONENT_ACCESS_NO_POLICY)
+                    || (ingressComponentAccessResult != COMPONENT_ACCESS_NO_POLICY);
+
+            if (isCallerOrTargetPcc && hasPolicy) {
+                PrivateComputeStatsLogUtil.logPccAssociationAllowType(
+                        PCC_ASSOCIATION_ALLOW_TYPE_REPORTED__ALLOW_TYPE__ALLOWED_PER_MANIFEST
+                );
+                return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                        PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__PERMITTED_PER_ALLOW_COMPONENT_ACCESS,
+                        true);
+            }
+
+            return PrivateComputeStatsLogUtil.encodeAssociationDecisionReason(
+                    PCC_ASSOCIATION_DECISION_REPORTED__MANIFEST_DECISION_ASSOCIATION_TYPE__TYPE_UNKNOWN,
+                    true);
+
         } finally {
             Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
+
+            if (!isCallerOrTargetPcc && hasPolicy) {
+                PrivateComputeStatsLogUtil.logNonPccAppAssociationLatencyWithPolicy(
+                        SystemClock.elapsedRealtimeNanos() - startTimeNanos);
+            }
         }
     }
 
@@ -3280,8 +3546,9 @@ public class ActivityManagerService extends IActivityManager.Stub
                     procs.get(i).transact(IBinder.SYSPROPS_TRANSACTION, data2, null,
                             Binder.FLAG_ONEWAY);
                 } catch (RemoteException e) {
+                } finally {
+                    data2.recycle();
                 }
-                data2.recycle();
             }
         }
         try {
@@ -3444,10 +3711,6 @@ public class ActivityManagerService extends IActivityManager.Stub
     @GuardedBy(anyOf = {"this", "mProcLock"})
     final ProcessMap<ProcessRecord> getProcessNamesLOSP() {
         return mProcessList.getProcessNamesLOSP();
-    }
-
-    void notifyPackageUse(String packageName, int reason) {
-        getPackageManagerInternal().notifyPackageUse(packageName, reason);
     }
 
     boolean startIsolatedProcess(String entryPoint, String[] entryPointArgs,
@@ -3648,14 +3911,14 @@ public class ActivityManagerService extends IActivityManager.Stub
     }
 
     /**
-     * Enforces that the uid of the caller matches the uid of the package.
+     * Enforces that the uid of the caller (i.e. {@link Binder#getCallingUid()}) matches the uid of
+     * the package since the package name can be arbitrarily passed in.
      *
      * @param packageName the name of the package to match uid against.
      * @param callingUid the uid of the caller.
-     * @param throwException throw exception if the uid does not match
      * @throws SecurityException if the calling uid doesn't match uid of the package.
      */
-    private void enforceCallingPackage(String packageName, int callingUid, boolean throwException) {
+    private void enforceCallingPackage(String packageName, int callingUid) {
         if (packageName == null) {
             throw new IllegalArgumentException("callingPackage cannot be null");
         }
@@ -3663,25 +3926,19 @@ public class ActivityManagerService extends IActivityManager.Stub
             // System and Root are always allowed
             return;
         }
-        if (Process.isSdkSandboxUid(callingUid)) {
-            // Sdk sandbox uids are expected to call on behalf of other uids and have their own
-            // checks and restrictions
-            return;
-        }
 
         final int userId = UserHandle.getUserId(callingUid);
         final PackageManagerInternal pmi = getPackageManagerInternal();
-        boolean isSameApp = enablePccFrameworkSupport()
-                ? pmi.isSameApp(packageName, /*flags*/ 0, callingUid, userId)
-                : pmi.getPackageUid(packageName, /*flags*/ 0, userId) == callingUid;
+        boolean isSameApp = pmi.isSameApp(packageName, /*flags*/ 0, callingUid, userId);
+        if (!isSameApp && Process.isSdkSandboxUid(callingUid)) {
+            // SDK sandbox may be calling on behalf of its client app uid so allow this if the
+            // package name is the same as the client app uid.
+            final int clientAppUid = Process.getAppUidForSdkSandboxUid(callingUid);
+            isSameApp = pmi.isSameApp(packageName, /*flags*/ 0, clientAppUid, userId);
+        }
+
         if (!isSameApp) {
-            final SecurityException e =
-                    new SecurityException(packageName + " does not belong to uid " + callingUid);
-            if (throwException) {
-                throw e;
-            } else {
-                Slog.wtf(TAG, e);
-            }
+            throw new SecurityException(packageName + " does not belong to uid " + callingUid);
         }
     }
 
@@ -3690,9 +3947,18 @@ public class ActivityManagerService extends IActivityManager.Stub
         mActivityTaskManager.setPackageScreenCompatMode(packageName, mode);
     }
 
-    private boolean hasUsageStatsPermission(String callingPackage, int callingUid, int callingPid) {
-        final int mode = mAppOpsService.noteOperation(AppOpsManager.OP_GET_USAGE_STATS,
-                callingUid, callingPackage, null, false, "", false).getOpMode();
+    /**
+     * @param noteOperation whether to actively note the operation in AppOps (which updates
+     *                      the "last used" timestamps). Should be {@code false} for passive
+     *                      background checks.
+     */
+    private boolean hasUsageStatsPermission(String callingPackage, int callingUid, int callingPid,
+            boolean noteOperation) {
+        final int mode = noteOperation
+                ? mAppOpsService.noteOperation(AppOpsManager.OP_GET_USAGE_STATS,
+                        callingUid, callingPackage, null, false, "", false).getOpMode()
+                : getAppOpsManager().checkOpNoThrow(AppOpsManager.OP_GET_USAGE_STATS,
+                        callingUid, callingPackage);
         if (mode == AppOpsManager.MODE_DEFAULT) {
             return checkPermission(Manifest.permission.PACKAGE_USAGE_STATS, callingPid, callingUid)
                     == PackageManager.PERMISSION_GRANTED;
@@ -3702,12 +3968,13 @@ public class ActivityManagerService extends IActivityManager.Stub
 
     private boolean hasUsageStatsPermission(String callingPackage) {
         return hasUsageStatsPermission(callingPackage,
-                Binder.getCallingUid(), Binder.getCallingPid());
+                Binder.getCallingUid(), Binder.getCallingPid(), /* noteOperation= */ true);
     }
 
     private void enforceUsageStatsPermission(String callingPackage,
             int callingUid, int callingPid, String operation) {
-        if (!hasUsageStatsPermission(callingPackage, callingUid, callingPid)) {
+        if (!hasUsageStatsPermission(
+                callingPackage, callingUid, callingPid, /* noteOperation= */ true)) {
             final String errorMsg = "Permission denial for <" + operation + "> from pid="
                     + Binder.getCallingPid() + ", uid=" + Binder.getCallingUid()
                     + " which requires PACKAGE_USAGE_STATS permission";
@@ -3942,8 +4209,17 @@ public class ActivityManagerService extends IActivityManager.Stub
     void crashApplicationWithTypeWithExtrasLocked(int uid, int initialPid, String packageName,
             int userId, String message, boolean force, int exceptionTypeId,
             @Nullable Bundle extras, @SubReason int subReason) {
+        crashApplicationWithTypeWithExtrasLocked(
+                uid, initialPid, packageName, userId, message, force, exceptionTypeId, extras,
+                ApplicationExitInfo.REASON_CRASH, subReason);
+    }
+
+    @GuardedBy("this")
+    void crashApplicationWithTypeWithExtrasLocked(int uid, int initialPid, String packageName,
+            int userId, String message, boolean force, int exceptionTypeId,
+            @Nullable Bundle extras, int reason, @SubReason int subReason) {
         mAppErrors.scheduleAppCrashLocked(uid, initialPid, packageName, userId,
-                message, force, exceptionTypeId, extras, subReason);
+                message, force, exceptionTypeId, extras, reason, subReason);
     }
 
     /**
@@ -4012,29 +4288,70 @@ public class ActivityManagerService extends IActivityManager.Stub
         return null;
     }
 
-    private void traceBinderDiedEvent(String processName, int uid, int pid) {
-        if (android.os.Flags.perfettoSdkTracingV3()) {
-            com.android.internal.dev.perfetto.sdk.PerfettoTrace
-                    .instant(PROC_LIFECYCLE_CATEGORY, "binder_died")
-                    .beginProto()
-                    .beginNested(BINDER_DIED_EVENT)
-                    .addField(AndroidBinderDiedEvent.UID, uid)
-                    .addField(AndroidBinderDiedEvent.PID, pid)
-                    .addField(AndroidBinderDiedEvent.PROCESS_NAME, processName)
-                    .endNested()
-                    .endProto()
-                    .emit();
+    private void traceBinderDiedEvent(String processName, int uid, int pid, long startSeqId) {
+        com.android.internal.dev.perfetto.sdk.PerfettoTrace
+                .instant(PROC_LIFECYCLE_CATEGORY, "binder_died")
+                .usingProcessNamedTrack(
+                        PROC_LIFECYCLE_TRACK_NAME.hashCode(), PROC_LIFECYCLE_TRACK_NAME)
+                .beginProto()
+                .beginNested(BINDER_DIED_EVENT)
+                .addField(AndroidBinderDiedEvent.UID, uid)
+                .addField(AndroidBinderDiedEvent.PID, pid)
+                .addField(AndroidBinderDiedEvent.PROCESS_NAME, processName)
+                .addField(AndroidBinderDiedEvent.START_SEQ_ID, startSeqId)
+                .endNested()
+                .endProto()
+                .emit();
+    }
+
+    /**
+     * Helper to read {@link ProcessRecord#getStartSeq()} while satisfying ErrorProne's static
+     * {@code @GuardedBy("mService")} lock analysis.
+     *
+     * Note: All caller methods in {@link ActivityManagerService} (such as {@code appDiedLocked})
+     * hold {@code ActivityManagerService.this} lock at runtime, which is identical to
+     * {@code app.mService}. However, ErrorProne's static checker compares lock expressions
+     * syntactically and reports a violation when calling {@code app.getStartSeq()} (guarded by
+     * {@code "mService"}) inside methods annotated {@code @GuardedBy("this")}. Explicitly
+     * synchronizing on {@code app.mService} here resolves this static analysis limitation.
+     */
+    private static long getAppStartSeq(@NonNull ProcessRecord app) {
+        synchronized (app.mService) {
+            return app.getStartSeq();
         }
     }
 
+    /**
+     * Handle the death of the process represented by {@code app}.
+     *
+     * @param app The {@link ProcessRecord} instance corresponding to the process that died.
+     * @param reason A human-readable string describing the reason for the death.
+     */
     @GuardedBy("this")
-    final void appDiedLocked(ProcessRecord app, String reason) {
-        appDiedLocked(app, app.getPid(), app.getThread(), false, reason);
+    final void appDiedLocked(ProcessRecord app, String reason, @Reason int exitInfoReason,
+            @SubReason int exitInfoSubReason) {
+        appDiedLocked(app, app.getPid(), app.getThread(), false, reason,
+                exitInfoReason, exitInfoSubReason);
     }
 
+    /**
+     * Handle the death of the process represented by {@code app}.
+     *
+     * @param app The {@link ProcessRecord} instance corresponding to the process that died.
+     * @param pid The ID of the process that died.
+     * @param thread The {@link IApplicationThread} of the process that died.
+     * @param fromBinderDied Indicates if this is originating from
+     *                       {@link android.os.IBinder.DeathRecipient}.
+     * @param reason A human-readable string describing the reason for the death.
+     * @param exitInfoReason The reason to be reported in
+     *                       {@link android.app.ApplicationExitInfo#getReason()}.
+     * @param exitInfoSubReason The sub-reason to be reported in
+     *                          {@link android.app.ApplicationExitInfo#getSubReason()}.
+     */
     @GuardedBy("this")
     final void appDiedLocked(ProcessRecord app, int pid, IApplicationThread thread,
-            boolean fromBinderDied, String reason) {
+            boolean fromBinderDied, String reason, @Reason int exitInfoReason,
+            @SubReason int exitInfoSubReason) {
         // First check if this ProcessRecord is actually active for the pid.
         final ProcessRecord curProc;
         synchronized (mPidsSelfLocked) {
@@ -4045,8 +4362,11 @@ public class ActivityManagerService extends IActivityManager.Stub
             boolean isSpurious = false;
 
             if (fromBinderDied) {
-                if (mProcessList.handleDyingAppDeathLocked(app, pid)) {
-                    traceBinderDiedEvent(app.processName, app.info.uid, pid);
+                // mProcessList.mService is identical to ActivityManagerService.this (held here).
+                @SuppressWarnings("GuardedBy")
+                final boolean handled = mProcessList.handleDyingAppDeathLocked(app, pid);
+                if (handled) {
+                    traceBinderDiedEvent(app.processName, app.uid, pid, getAppStartSeq(app));
                 } else {
                     isSpurious = true;
                 }
@@ -4065,8 +4385,7 @@ public class ActivityManagerService extends IActivityManager.Stub
         if (!app.isKilled()) {
             if (!fromBinderDied) {
                 killProcessQuiet(pid);
-                mProcessList.noteAppKill(app, ApplicationExitInfo.REASON_OTHER,
-                        ApplicationExitInfo.SUBREASON_UNKNOWN, reason);
+                mProcessList.noteAppKill(app, exitInfoReason, exitInfoSubReason, reason);
             }
             app.killProcessGroupIfNecessaryLocked(true, reason);
             synchronized (mProcLock) {
@@ -4086,7 +4405,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                 reportUidInfoMessageLocked(TAG,
                         "Process " + app.processName + " (pid " + pid + ") has died: "
                         + ProcessList.makeOomAdjString(setAdj, true) + " "
-                        + ProcessList.makeProcStateString(setProcState), app.info.uid);
+                        + ActivityManager.procStateToString(setProcState), app.info.uid);
                 mAppProfiler.setAllowLowerMemLevelLocked(true);
             } else {
                 // Note that we always want to do oom adj to update our state with the
@@ -4098,7 +4417,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                 app.forEachConnectionHost((host) -> enqueueOomAdjTargetLocked(host));
             }
 
-            traceBinderDiedEvent(app.processName, app.info.uid, pid);
+            traceBinderDiedEvent(app.processName, app.uid, pid, getAppStartSeq(app));
 
             EventLogTags.writeAmProcDied(app.userId, pid, app.processName, setAdj,
                     setProcState);
@@ -4120,7 +4439,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                     "Process " + app.processName + " (pid " + pid
                             + ") has died and restarted (pid " + app.getPid() + ").", app.info.uid);
 
-            traceBinderDiedEvent(app.processName, app.info.uid, pid);
+            traceBinderDiedEvent(app.processName, app.uid, pid, getAppStartSeq(app));
 
             EventLogTags.writeAmProcDied(app.userId, app.getPid(), app.processName,
                     setAdj, setProcState);
@@ -4189,7 +4508,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                 }
 
                 int hostAppUid = uid;
-                if (enablePccFrameworkSupport() && Process.isPrivateComputeCoreUid(uid)) {
+                if (Process.isPrivateComputeCoreUid(uid)) {
                     try {
                         hostAppUid = getPackageManager().getAppUidForPrivateComputeCoreUid(uid);
                     } catch (RemoteException e) {
@@ -4270,7 +4589,7 @@ public class ActivityManagerService extends IActivityManager.Stub
             try {
                 // Clear application user data
                 pm.clearApplicationUserData(packageName, localObserver, resolvedUserId,
-                        restorePregrantedPermissions);
+                        keepState, restorePregrantedPermissions);
 
                 if (appInfo != null) {
                     // Restore already established notification state and permission grants,
@@ -4284,6 +4603,11 @@ public class ActivityManagerService extends IActivityManager.Stub
                         // Reset notification state
                         INotificationManager inm = NotificationManager.getService();
                         inm.clearData(packageName, appInfo.uid, uid == appInfo.uid);
+
+                        if (android.app.Flags.refactorModesCode()) {
+                            LocalServices.getService(ContextualModeManagerInternal.class).clearData(
+                                    packageName, appInfo.uid);
+                        }
                     }
 
                     // Clear its scheduled jobs
@@ -4433,13 +4757,46 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
 
         final int callingPid = Binder.getCallingPid();
-        userId = mUserController.handleIncomingUser(callingPid, Binder.getCallingUid(),
+        final int callingUid = Binder.getCallingUid();
+        userId = mUserController.handleIncomingUser(callingPid, callingUid,
                 userId, true, ALLOW_FULL_ONLY, "stopAppForUser", null);
         final long callingId = Binder.clearCallingIdentity();
         try {
-            stopAppForUserInternal(packageName, userId);
+            stopAppForUserInternal(packageName, userId, callingUid, callingPid);
         } finally {
             Binder.restoreCallingIdentity(callingId);
+        }
+    }
+
+    /**
+     * Sets the list of apps that should receive elevated OOM adjustment due to prewarming.
+     *
+     * <p>Note: Target packages are intentionally not validated against
+     * {@code SystemConfig.getWearPrewarmPackages()}. The {@code wear-prewarm-packages} system
+     * configuration declares default apps to prewarm rather than an allowlist; privileged callers
+     * with {@link android.Manifest.permission#MANAGE_ACTIVITY_TASKS} may dynamically adjust
+     * prewarmed apps (e.g. for active complication providers).
+     */
+    @Override
+    @EnforcePermission(MANAGE_ACTIVITY_TASKS)
+    @SuppressWarnings("GuardedBy")
+    public void setPrewarmedApps(@Nullable List<String> added, @Nullable List<String> removed,
+            int userId, boolean triggerOomAdjUpdate) {
+        setPrewarmedApps_enforcePermission();
+        if (!mOomAdjuster.isWearActivityPrewarmingEnabled()) {
+            return;
+        }
+        userId = mUserController.handleIncomingUser(Binder.getCallingPid(), Binder.getCallingUid(),
+                userId, false, ALLOW_NON_FULL, "setPrewarmedApps", null);
+        final long origId = Binder.clearCallingIdentity();
+        try {
+            synchronized (mGlobalLock) {
+                synchronized (mProcLock) {
+                    mOomAdjuster.setPrewarmedApps(added, removed, userId, triggerOomAdjUpdate);
+                }
+            }
+        } finally {
+            Binder.restoreCallingIdentity(origId);
         }
     }
 
@@ -4488,7 +4845,8 @@ public class ActivityManagerService extends IActivityManager.Stub
             throw new SecurityException(msg);
         }
         final int callingPid = Binder.getCallingPid();
-        userId = mUserController.handleIncomingUser(callingPid, Binder.getCallingUid(),
+        final int callingUid = Binder.getCallingUid();
+        userId = mUserController.handleIncomingUser(callingPid, callingUid,
                 userId, true, ALLOW_FULL_ONLY, "forceStopPackage", null);
         final long callingId = Binder.clearCallingIdentity();
         try {
@@ -4539,11 +4897,16 @@ public class ActivityManagerService extends IActivityManager.Stub
                             description = reason;
                         }
 
-                        forceStopPackageLocked(packageName, UserHandle.getAppId(pkgUid),
+                        @SuppressWarnings("GuardedBy")
+                        boolean unused = forceStopPackageLocked(packageName,
+                                UserHandle.getAppId(pkgUid),
                                 false /* callerWillRestart */, false /* purgeCache */,
                                 true /* doIt */, false /* evenPersistent */,
                                 false /* uninstalling */, true /* packageStateStopped */,
-                                user, description);
+                                user, description,
+                                ApplicationExitInfo.REASON_USER_REQUESTED,
+                                ApplicationExitInfo.SUBREASON_UNKNOWN,
+                                callingUid, callingPid);
                         finishForceStopPackageLocked(packageName, pkgUid);
                     }
                 }
@@ -4588,7 +4951,7 @@ public class ActivityManagerService extends IActivityManager.Stub
      */
     @Override
     public void killApplication(String pkg, int appId, @CanBeALL @UserIdInt int userId,
-            String reason, int exitInfoReason) {
+            String reason, @Reason int exitInfoReason, @SubReason int exitInfoSubReason) {
         if (pkg == null) {
             return;
         }
@@ -4607,7 +4970,8 @@ public class ActivityManagerService extends IActivityManager.Stub
             SomeArgs args = SomeArgs.obtain();
             args.arg1 = pkg;
             args.arg2 = reason;
-            args.arg3 = exitInfoReason;
+            args.argi1 = exitInfoReason;
+            args.argi2 = exitInfoSubReason;
             msg.obj = args;
             mHandler.sendMessage(msg);
         } else {
@@ -4805,7 +5169,8 @@ public class ActivityManagerService extends IActivityManager.Stub
     }
 
     void cleanupDisabledPackageComponentsLocked(
-            String packageName, int userId, String[] changedClasses) {
+            String packageName, int userId, String[] changedClasses, int callingUid,
+            int callingPid) {
 
         Set<String> disabledClasses = null;
         boolean packageDisabled = false;
@@ -4869,14 +5234,15 @@ public class ActivityManagerService extends IActivityManager.Stub
         // Clean-up disabled services.
         mServices.bringDownDisabledPackageServicesLocked(
                 packageName, disabledClasses, userId, false /* evenPersistent */,
-                false /* fullStop */, true /* doIt */);
+                false /* fullStop */, true /* doIt */, callingUid, callingPid);
 
         // Clean-up disabled providers.
         ArrayList<ContentProviderRecord> providers = new ArrayList<>();
         mCpHelper.getProviderMap().collectPackageProvidersLocked(
                 packageName, disabledClasses, true, false, userId, providers);
         for (int i = providers.size() - 1; i >= 0; i--) {
-            mCpHelper.removeDyingProviderLocked(null, providers.get(i), true);
+            mCpHelper.removeDyingProviderLocked(null, providers.get(i), true,
+                    callingUid, callingPid);
         }
 
         // Clean-up disabled broadcast receivers.
@@ -4904,7 +5270,8 @@ public class ActivityManagerService extends IActivityManager.Stub
         mProcessList.killAppZygotesLocked(packageName, appId, userId, true /* force */);
     }
 
-    void stopAppForUserInternal(final String packageName, @UserIdInt final int userId) {
+    void stopAppForUserInternal(final String packageName, @UserIdInt final int userId,
+            int callingUid, int callingPid) {
         final int uid = getPackageManagerInternal().getPackageUid(packageName,
                 MATCH_DEBUG_TRIAGED_MISSING | MATCH_ANY_USER, userId);
         if (uid < 0) {
@@ -4947,7 +5314,8 @@ public class ActivityManagerService extends IActivityManager.Stub
             }
 
             mServices.bringDownDisabledPackageServicesLocked(
-                    packageName, null, userId, false, true, true);
+                    packageName, null, userId, false, true, true,
+                    callingUid, callingPid);
             mServices.onUidRemovedLocked(uid);
 
             if (mBooted) {
@@ -4962,7 +5330,9 @@ public class ActivityManagerService extends IActivityManager.Stub
         int minOomAdj = evenImportantServices ? INVALID_ADJ : FOREGROUND_APP_ADJ;
         return forceStopPackageInternalLocked(null, -1, false, false,
                 true, false, false, false, userId, reasonString,
-                ApplicationExitInfo.REASON_USER_STOPPED, minOomAdj);
+                ApplicationExitInfo.REASON_USER_STOPPED,
+                ApplicationExitInfo.SUBREASON_UNKNOWN, minOomAdj, Binder.getCallingUid(),
+                Binder.getCallingPid());
     }
 
     @GuardedBy("this")
@@ -4980,18 +5350,40 @@ public class ActivityManagerService extends IActivityManager.Stub
     final boolean forceStopPackageLocked(String packageName, int appId,
             boolean callerWillRestart, boolean purgeCache, boolean doit,
             boolean evenPersistent, boolean uninstalling, boolean packageStateStopped,
-            @CanBeALL @UserIdInt int userId, String reasonString, int reason) {
+            @CanBeALL @UserIdInt int userId, String reasonString, @Reason int reason) {
+        return forceStopPackageLocked(packageName, appId, callerWillRestart, purgeCache, doit,
+                evenPersistent, uninstalling, packageStateStopped, userId, reasonString,
+                reason, ApplicationExitInfo.SUBREASON_UNKNOWN);
+    }
+
+    @GuardedBy("this")
+    final boolean forceStopPackageLocked(String packageName, int appId,
+            boolean callerWillRestart, boolean purgeCache, boolean doit,
+            boolean evenPersistent, boolean uninstalling, boolean packageStateStopped,
+            @CanBeALL @UserIdInt int userId, String reasonString, @Reason int reason,
+            @SubReason int subReason) {
+        return forceStopPackageLocked(packageName, appId, callerWillRestart, purgeCache, doit,
+                evenPersistent, uninstalling, packageStateStopped, userId, reasonString,
+                reason, subReason, Binder.getCallingUid(), Binder.getCallingPid());
+    }
+
+    @GuardedBy("this")
+    final boolean forceStopPackageLocked(String packageName, int appId,
+            boolean callerWillRestart, boolean purgeCache, boolean doit,
+            boolean evenPersistent, boolean uninstalling, boolean packageStateStopped,
+            @CanBeALL @UserIdInt int userId, String reasonString, @Reason int reason,
+            @SubReason int subReason, int callingUid, int callingPid) {
         return forceStopPackageInternalLocked(packageName, appId, callerWillRestart, purgeCache,
                 doit, evenPersistent, uninstalling, packageStateStopped, userId, reasonString,
-                reason, INVALID_ADJ);
+                reason, subReason, INVALID_ADJ, callingUid, callingPid);
     }
 
     @GuardedBy("this")
     private boolean forceStopPackageInternalLocked(String packageName, int appId,
             boolean callerWillRestart, boolean purgeCache, boolean doit,
             boolean evenPersistent, boolean uninstalling, boolean packageStateStopped,
-            @CanBeALL @UserIdInt int userId, String reasonString, int reason,
-            @OomAdjust int minOomAdj) {
+            @CanBeALL @UserIdInt int userId, String reasonString, @Reason int reason,
+            @SubReason int subReason, @OomAdjust int minOomAdj, int callingUid, int callingPid) {
         int i;
 
         if (userId == UserHandle.USER_ALL && packageName == null) {
@@ -5022,11 +5414,9 @@ public class ActivityManagerService extends IActivityManager.Stub
             // becomes visible when killing its other processes with visible activities.
             didSomething = mAtmInternal.onForceStopPackage(
                     packageName, doit, evenPersistent, userId);
-            int subReason;
-            if (reason == ApplicationExitInfo.REASON_USER_REQUESTED) {
+            if (subReason == ApplicationExitInfo.SUBREASON_UNKNOWN
+                    && reason == ApplicationExitInfo.REASON_USER_REQUESTED) {
                 subReason = ApplicationExitInfo.SUBREASON_FORCE_STOP;
-            } else {
-                subReason = ApplicationExitInfo.SUBREASON_UNKNOWN;
             }
 
             didSomething |= mProcessList.killPackageProcessesLSP(packageName, appId, userId,
@@ -5054,7 +5444,7 @@ public class ActivityManagerService extends IActivityManager.Stub
 
         if (mServices.bringDownDisabledPackageServicesLocked(
                 packageName, null /* filterByClasses */, userId, evenPersistent,
-                true, doit, minOomAdj)) {
+                true, doit, minOomAdj, callingUid, callingPid)) {
             if (!doit) {
                 return true;
             }
@@ -5076,7 +5466,8 @@ public class ActivityManagerService extends IActivityManager.Stub
             didSomething = true;
         }
         for (i = providers.size() - 1; i >= 0; i--) {
-            mCpHelper.removeDyingProviderLocked(null, providers.get(i), true);
+            mCpHelper.removeDyingProviderLocked(null, providers.get(i), true,
+                    callingUid, callingPid);
         }
 
         // Remove transient permissions granted from/to this package/user
@@ -5293,18 +5684,19 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
 
         EventLogTags.writeAmProcBound(app.userId, pid, app.processName);
-        if (android.os.Flags.perfettoSdkTracingV3()) {
-            com.android.internal.dev.perfetto.sdk.PerfettoTrace
-                    .instant(PROC_LIFECYCLE_CATEGORY, "process_bound")
-                    .beginProto()
-                    .beginNested(PROCESS_START_EVENT)
-                    .addField(UID, app.info.uid)
-                    .addField(PID, pid)
-                    .addField(PROCESS_NAME, app.processName)
-                    .endNested()
-                    .endProto()
-                    .emit();
-        }
+        com.android.internal.dev.perfetto.sdk.PerfettoTrace
+                .instant(PROC_LIFECYCLE_CATEGORY, "process_bound")
+                .usingProcessNamedTrack(
+                        PROC_LIFECYCLE_TRACK_NAME.hashCode(), PROC_LIFECYCLE_TRACK_NAME)
+                .beginProto()
+                .beginNested(PROCESS_START_EVENT)
+                .addField(UID, app.uid)
+                .addField(PID, pid)
+                .addField(PROCESS_NAME, app.processName)
+                .addField(START_SEQ_ID, getAppStartSeq(app))
+                .endNested()
+                .endProto()
+                .emit();
 
         synchronized (mProcLock) {
             mProcessStateController.setAttachingProcessStatesLSP(app);
@@ -5342,28 +5734,46 @@ public class ActivityManagerService extends IActivityManager.Stub
         final BackupRecord backupTarget = mBackupTargets.get(app.userId);
         try {
             int testMode = ApplicationThreadConstants.DEBUG_OFF;
-            if (mDebugApp != null && mDebugApp.equals(processName)) {
-                if (mWaitForDebugger) {
-                    if (mSuspendUponWait) {
-                        testMode = ApplicationThreadConstants.DEBUG_SUSPEND;
+            final boolean isDebuggingApp;
+            if (Flags.preventDebuggingBypass()) {
+                isDebuggingApp = mDebugApp != null && mDebugApp.equals(processName)
+                        && (mDebugUid == Process.INVALID_UID || mDebugUid == app.uid);
+            } else {
+                isDebuggingApp = mDebugApp != null && mDebugApp.equals(processName);
+            }
+            if (isDebuggingApp) {
+                if (!Flags.preventDebuggingBypass() || Build.IS_DEBUGGABLE || app.isDebuggable()) {
+                    if (mWaitForDebugger) {
+                        if (mSuspendUponWait) {
+                            testMode = ApplicationThreadConstants.DEBUG_SUSPEND;
+                        } else {
+                            testMode = ApplicationThreadConstants.DEBUG_WAIT;
+                        }
                     } else {
-                        testMode = ApplicationThreadConstants.DEBUG_WAIT;
+                        testMode = ApplicationThreadConstants.DEBUG_ON;
                     }
-                } else {
-                    testMode = ApplicationThreadConstants.DEBUG_ON;
+                    app.setDebugging(true);
                 }
-                app.setDebugging(true);
                 if (mDebugTransient) {
                     mDebugApp = mOrigDebugApp;
                     mWaitForDebugger = mOrigWaitForDebugger;
+                    if (Flags.preventDebuggingBypass()) {
+                        mDebugUid = mOrigDebugUid;
+                    }
                 }
             }
 
             boolean enableTrackAllocation = false;
             synchronized (mProcLock) {
                 if (mTrackAllocationApp != null && mTrackAllocationApp.equals(processName)) {
-                    enableTrackAllocation = true;
-                    mTrackAllocationApp = null;
+                    if (!Flags.preventDebuggingBypass() || Build.IS_DEBUGGABLE
+                            || app.isDebuggable()) {
+                        // Passed to the app's ActivityThread via bindApplication() to enable VM
+                        // allocation tracking. Tracking is restricted to debuggable builds or apps
+                        // to prevent performance overhead in production.
+                        enableTrackAllocation = true;
+                        mTrackAllocationApp = null;
+                    }
                 }
             }
 
@@ -5378,10 +5788,6 @@ public class ActivityManagerService extends IActivityManager.Stub
 
             final ActiveInstrumentation instr = app.getActiveInstrumentation();
 
-            if (instr != null) {
-                notifyPackageUse(instr.mClass.getPackageName(),
-                                 PackageManager.NOTIFY_PACKAGE_USE_INSTRUMENTATION);
-            }
             ApplicationInfo appInfo = instr != null ? instr.mTargetInfo : app.info;
 
             ProfilerInfo profilerInfo = mAppProfiler.setupProfilerInfoLocked(thread, app, instr);
@@ -5427,6 +5833,26 @@ public class ActivityManagerService extends IActivityManager.Stub
             final ActiveInstrumentation instr2 = app.getActiveInstrumentation();
             if (mPlatformCompat != null) {
                 mPlatformCompat.resetReporting(app.info);
+            }
+            boolean enableOopr = false;
+            if (com.android.graphics.libgui.flags.Flags.outOfProcessRendering()
+                    && SurfaceControl.isGraphiteEnabled()) {
+                final boolean isSystemApp = (appInfo.flags & (ApplicationInfo.FLAG_SYSTEM
+                        | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
+                if (isSystemApp) {
+                    final PackageManagerInternal pmInt = getPackageManagerInternal();
+                    if (pmInt != null) {
+                        final ComponentName sysUiComponent = pmInt.getSystemUiServiceComponent();
+                        final boolean isSystemUi = sysUiComponent != null
+                                && appInfo.packageName.equals(sysUiComponent.getPackageName());
+                        final ComponentName defaultHome = pmInt.getDefaultHomeActivity(app.userId);
+                        final boolean isDefaultHome = defaultHome != null
+                                && appInfo.packageName.equals(defaultHome.getPackageName());
+                        final boolean isHomeProcess =
+                                app.getWindowProcessController().isHomeProcess();
+                        enableOopr = isSystemUi || isDefaultHome || isHomeProcess;
+                    }
+                }
             }
             final ProviderInfoList providerList = ProviderInfoList.fromList(providers);
             app.mProfile.mLastCpuDelayTime.set(app.getCpuDelayTime());
@@ -5479,7 +5905,8 @@ public class ActivityManagerService extends IActivityManager.Stub
                         serializedSystemFontMap,
                         mApplicationSharedMemoryReadOnlyFd,
                         app.getStartElapsedTime(),
-                        app.getStartUptime());
+                        app.getStartUptime(),
+                        enableOopr);
             }
 
             Message msg = mHandler.obtainMessage(BIND_APPLICATION_TIMEOUT_SOFT_MSG);
@@ -5562,9 +5989,6 @@ public class ActivityManagerService extends IActivityManager.Stub
 
     @Override
     public final void attachNativeApplication(IBinder nativeThread, long startSeq) {
-        if (!android.os.Flags.nativeFrameworkPrototype()) {
-            throw new SecurityException("Unsupported application interface");
-        }
         if (nativeThread == null) {
             throw new SecurityException("Null application interface");
         }
@@ -5664,8 +6088,6 @@ public class ActivityManagerService extends IActivityManager.Stub
                             "New app is backup target, launching agent for " + app);
                 }
 
-                notifyPackageUse(backupTarget.appInfo.packageName,
-                        PackageManager.NOTIFY_PACKAGE_USE_BACKUP);
                 try {
                     app.getThread().scheduleCreateBackupAgent(backupTarget.appInfo,
                             backupTarget.backupMode, backupTarget.userId,
@@ -5678,7 +6100,8 @@ public class ActivityManagerService extends IActivityManager.Stub
 
             if (badApp) {
                 app.killLocked("error during init",
-                        ApplicationExitInfo.REASON_INITIALIZATION_FAILURE, true);
+                        ApplicationExitInfo.REASON_INITIALIZATION_FAILURE,
+                        ApplicationExitInfo.SUBREASON_UNKNOWN, true);
                 handleAppDiedLocked(app, pid, false, true, false /* fromBinderDied */);
                 return;
             }
@@ -5692,26 +6115,35 @@ public class ActivityManagerService extends IActivityManager.Stub
             final long bindApplicationDelay = app.getBindApplicationTime()
                     - app.getStartUptime();
             final long startDelay = SystemClock.uptimeMillis() - app.getStartUptime();
+            final int hostingZygoteVariantPerfetto = hostingRecord.isNativeService()
+                    ? HOSTING_ZYGOTE_VARIANT_NATIVE
+                    : HOSTING_ZYGOTE_VARIANT_LEGACY;
 
-            if (android.os.Flags.perfettoSdkTracingV3()) {
-                com.android.internal.dev.perfetto.sdk.PerfettoTrace
-                        .instant(PROC_LIFECYCLE_CATEGORY, "process_start")
-                        .beginProto()
-                        .beginNested(PROCESS_START_EVENT)
-                        .addField(UID, app.info.uid)
-                        .addField(PID, pid)
-                        .addField(BIND_APPLICATION_DELAY_MS, bindApplicationDelay)
-                        .addField(PROCESS_START_DELAY_MS, startDelay)
-                        .addField(HOSTING_NAME, hostingRecord.getName())
-                        .addField(HOSTING_TYPE,
-                                HostingRecord.getHostingTypeIdStatsd(hostingRecord.getType()))
-                        .addField(TRIGGER_TYPE,
-                                HostingRecord.getTriggerTypeForStatsd(
-                                        hostingRecord.getTriggerType()))
-                        .endNested()
-                        .endProto()
-                        .emit();
-            }
+            com.android.internal.dev.perfetto.sdk.PerfettoTrace
+                    .instant(PROC_LIFECYCLE_CATEGORY, "process_start")
+                    .usingProcessNamedTrack(
+                            PROC_LIFECYCLE_TRACK_NAME.hashCode(), PROC_LIFECYCLE_TRACK_NAME)
+                    .beginProto()
+                    .beginNested(PROCESS_START_EVENT)
+                    .addField(UID, app.uid)
+                    .addField(PACKAGE_UID, app.info.uid)
+                    .addField(CALLER_UID, hostingRecord.getCallerUid())
+                    .addField(DEFINING_UID, getDefiningUidOrFallback(app))
+                    .addField(PID, pid)
+                    .addField(BIND_APPLICATION_DELAY_MS, bindApplicationDelay)
+                    .addField(PROCESS_START_DELAY_MS, startDelay)
+                    .addField(HOSTING_NAME, hostingRecord.getName())
+                    .addField(HOSTING_TYPE,
+                            HostingRecord.getHostingTypeIdStatsd(hostingRecord.getType()))
+                    .addField(HOSTING_ZYGOTE_VARIANT, hostingZygoteVariantPerfetto)
+                    .addField(TRIGGER_TYPE,
+                            HostingRecord.getTriggerTypeForStatsd(hostingRecord.getTriggerType()))
+                    .addField(START_SEQ_ID, getAppStartSeq(app))
+                    .endNested()
+                    .endProto()
+                    .emit();
+
+            final int hostingZygoteVariant = getHostingZygoteVariant(hostingRecord);
 
             FrameworkStatsLog.write(
                     FrameworkStatsLog.PROCESS_START_TIME,
@@ -5731,7 +6163,8 @@ public class ActivityManagerService extends IActivityManager.Stub
                     hostingRecord.getCallerProcessName(),
                     hostingRecord.getHostingAuthority(),
                     hostingRecord.isProviderStable(),
-                    hostingRecord.getHostingZygote());
+                    hostingRecord.getHostingZygote(),
+                    hostingZygoteVariant);
         }
     }
 
@@ -5759,7 +6192,7 @@ public class ActivityManagerService extends IActivityManager.Stub
 
         if (timestampApplicationOnCreateNs > 0) {
             addStartInfoTimestampInternal(ApplicationStartInfo.START_TIMESTAMP_APPLICATION_ONCREATE,
-                    timestampApplicationOnCreateNs, UserHandle.getUserId(uid), uid);
+                    timestampApplicationOnCreateNs, UserHandle.getUserId(uid), uid, pid);
         }
     }
 
@@ -5789,7 +6222,11 @@ public class ActivityManagerService extends IActivityManager.Stub
             anrMessage = "Process " + app + " failed to complete startup";
         }
 
-        mAnrHelper.appNotResponding(app, TimeoutRecord.forAppStart(anrMessage));
+        TimeoutRecord timeoutRecord = mTimeoutRecordTracker.getOrCreateTimeoutRecord(
+                TimeoutRecord.NO_ORIGINATION_ID,
+                AnrTypes.ANR_TYPE_APPLICATION_START, SystemClock.uptimeMillis());
+        timeoutRecord.setReason(anrMessage);
+        mAnrHelper.appNotResponding(app, timeoutRecord);
     }
 
     /**
@@ -6343,7 +6780,7 @@ public class ActivityManagerService extends IActivityManager.Stub
         if (target instanceof PendingIntentRecord) {
             final PendingIntentRecord originalRecord = (PendingIntentRecord) target;
 
-            addCreatorToken(intent, originalRecord.getPackageName());
+            addCreatorToken(intent, originalRecord.getPackageName(), true);
 
             // In multi-display scenarios, there can be background users who execute the
             // PendingIntent. In these scenarios, we don't want to use the foreground user as the
@@ -6352,7 +6789,7 @@ public class ActivityManagerService extends IActivityManager.Stub
             final UserManagerInternal umInternal =
                     LocalServices.getService(UserManagerInternal.class);
             final int callingUserId = UserHandle.getCallingUserId();
-            if (UserManager.isVisibleBackgroundUsersEnabled()
+            if (UserManager.isVisibleBackgroundFullUsersEnabled()
                     && originalKey.userId == UserHandle.USER_CURRENT
                     && callingUserId != UserHandle.USER_SYSTEM
                     && umInternal.isUserVisible(callingUserId)) {
@@ -6603,69 +7040,55 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
     }
 
-    void importanceTokenDied(ImportanceToken token) {
-        synchronized (mGlobalLock) {
-            ProcessRecord pr = null;
-            synchronized (mPidsSelfLocked) {
-                ImportanceToken cur
-                    = mImportantProcesses.get(token.pid);
-                if (cur != token) {
-                    return;
-                }
-                mImportantProcesses.remove(token.pid);
-                pr = mPidsSelfLocked.get(token.pid);
-                if (pr == null) {
-                    return;
-                }
-                mProcessStateController.setForcingToImportant(pr, null);
-                clearProcessForegroundLocked(pr);
-            }
-            mProcessStateController.runUpdate(pr, OOM_ADJ_REASON_UI_VISIBILITY);
-        }
-    }
-
     /**
-     * @deprecated Use {@link ActivityManagerInternal#setIsToastActive(int, boolean, String)}
-     *             instead. This method will be removed in the future.
+     * @deprecated Use {@link ActivityManagerInternal#setIsToastActive(int, boolean)} or create
+     *             new dedicated state within {@link ProcessRecordInternal}. This method will be
+     *             removed in the future.
      */
+    @Deprecated
     @Override
     public void setProcessImportant(IBinder token, int pid, boolean isForeground, String reason) {
-        if (Flags.simplifyToastImportance()) {
-            throw new IllegalStateException("AMS.setProcessImportant is not supported anymore!"
-                    + " Please use AMI.setIsToastActive instead.");
-        }
         enforceCallingPermission(android.Manifest.permission.SET_PROCESS_LIMIT,
                 "setProcessImportant()");
+
+        final String msg = "setProcessImportant is deprecated and will be removed in the future! "
+                + "Please use setIsToastActive or other alternatives instead. Arguments: [token="
+                + token + ", pid=" + pid + ", isForeground=" + isForeground + ", reason=" + reason
+                + "], Caller: [uid=" + Binder.getCallingUid() + ", pid=" + Binder.getCallingPid()
+                + "]";
+        if (Flags.removeSetProcessImportant()) {
+            throw new UnsupportedOperationException(msg);
+        } else {
+            Slog.wtf(TAG, msg);
+        }
+
         synchronized(this) {
             boolean changed = false;
 
-            ProcessRecord pr = null;
+            final ProcessRecord pr;
             synchronized (mPidsSelfLocked) {
                 pr = mPidsSelfLocked.get(pid);
                 if (pr == null && isForeground) {
                     Slog.w(TAG, "setProcessForeground called on unknown pid: " + pid);
                     return;
                 }
-                ImportanceToken oldToken = mImportantProcesses.get(pid);
+                final ImportanceToken oldToken = mImportantProcesses.get(pid);
                 if (oldToken != null) {
                     oldToken.token.unlinkToDeath(oldToken, 0);
                     mImportantProcesses.remove(pid);
                     if (pr != null) {
-                        mProcessStateController.setForcingToImportant(pr, null);
+                        mProcessStateController.setForcedToImportant(pr,
+                                /* forcedToImportant= */ false);
                     }
                     changed = true;
                 }
                 if (isForeground && token != null) {
-                    ImportanceToken newToken = new ImportanceToken(pid, token, reason) {
-                        @Override
-                        public void binderDied() {
-                            importanceTokenDied(this);
-                        }
-                    };
+                    final ImportanceToken newToken = new ImportanceToken(pid, token, reason);
                     try {
                         token.linkToDeath(newToken, 0);
                         mImportantProcesses.put(pid, newToken);
-                        mProcessStateController.setForcingToImportant(pr, newToken);
+                        mProcessStateController.setForcedToImportant(pr,
+                                /* forcedToImportant= */ true);
                         changed = true;
                     } catch (RemoteException e) {
                         // If the process died while doing this, we will later
@@ -6718,23 +7141,17 @@ public class ActivityManagerService extends IActivityManager.Stub
     // PROCESS INFO
     // =========================================================
 
-    static class ProcessInfoService extends IProcessInfoService.Stub {
-        final ActivityManagerService mActivityManagerService;
-        ProcessInfoService(ActivityManagerService activityManagerService) {
-            mActivityManagerService = activityManagerService;
-        }
-
+    /** Helper Binder implementation for "processinfo" service. */
+    private final class ProcessInfoService extends IProcessInfoService.Stub {
         @Override
         public void getProcessStatesFromPids(/*in*/ int[] pids, /*out*/ int[] states) {
-            mActivityManagerService.getProcessStatesAndOomScoresForPIDs(
-                    /*in*/ pids, /*out*/ states, null);
+            getProcessStatesAndOomScoresForPIDs(/*in*/ pids, /*out*/ states, /*scores=*/ null);
         }
 
         @Override
         public void getProcessStatesAndOomScoresFromPids(
                 /*in*/ int[] pids, /*out*/ int[] states, /*out*/ int[] scores) {
-            mActivityManagerService.getProcessStatesAndOomScoresForPIDs(
-                    /*in*/ pids, /*out*/ states, /*out*/ scores);
+            getProcessStatesAndOomScoresForPIDs(/*in*/ pids, /*out*/ states, /*out*/ scores);
         }
     }
 
@@ -6787,7 +7204,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                     } else {
                         states[i] = pr.getProcState();
                         if (scores != null) {
-                            scores[i] = pr.getCurAdj();
+                            scores[i] = pr.getOomAdj();
                         }
                     }
                 } else {
@@ -6811,41 +7228,36 @@ public class ActivityManagerService extends IActivityManager.Stub
     // PERMISSIONS
     // =========================================================
 
-    static class PermissionController extends IPermissionController.Stub {
-        ActivityManagerService mActivityManagerService;
-        PermissionController(ActivityManagerService activityManagerService) {
-            mActivityManagerService = activityManagerService;
-        }
-
+    /** Helper Binder implementation for "permission" service. */
+    private final class PermissionController extends IPermissionController.Stub {
         @Override
         public boolean checkPermission(String permission, int pid, int uid) {
-            return mActivityManagerService.checkPermission(permission, pid,
-                    uid) == PackageManager.PERMISSION_GRANTED;
+            return ActivityManagerService.this.checkPermission(permission, pid, uid)
+                    == PackageManager.PERMISSION_GRANTED;
         }
 
         @Override
         public int noteOp(String op, int uid, String packageName) {
             // TODO moltmann: Allow to specify featureId
-            return mActivityManagerService.mAppOpsService
-                    .noteOperation(AppOpsManager.strOpToOp(op), uid, packageName, null,
-                            false, "", false).getOpMode();
+            return mAppOpsService.noteOperation(AppOpsManager.strOpToOp(op), uid, packageName,
+                    /*attributionTag=*/ null, /*shouldCollectAsyncNotedOp=*/ false,
+                    /*message=*/ "", /*shouldCollectMessage=*/ false).getOpMode();
         }
 
         @Override
         public String[] getPackagesForUid(int uid) {
-            return mActivityManagerService.mContext.getPackageManager()
-                    .getPackagesForUid(uid);
+            return mContext.getPackageManager().getPackagesForUid(uid);
         }
 
         @Override
         public boolean isRuntimePermission(String permission) {
             try {
-                PermissionInfo info = mActivityManagerService.mContext.getPackageManager()
-                        .getPermissionInfo(permission, 0);
+                PermissionInfo info = mContext.getPackageManager().getPermissionInfo(
+                        permission, 0);
                 return (info.protectionLevel & PermissionInfo.PROTECTION_MASK_BASE)
                         == PermissionInfo.PROTECTION_DANGEROUS;
             } catch (NameNotFoundException nnfe) {
-                Slog.e(TAG, "No such permission: "+ permission, nnfe);
+                Slog.e(TAG, "No such permission: " + permission, nnfe);
             }
             return false;
         }
@@ -6853,10 +7265,22 @@ public class ActivityManagerService extends IActivityManager.Stub
         @Override
         public int getPackageUid(String packageName, int flags) {
             try {
-                return mActivityManagerService.mContext.getPackageManager()
-                        .getPackageUid(packageName, flags);
+                return mContext.getPackageManager().getPackageUid(packageName, flags);
             } catch (NameNotFoundException nnfe) {
                 return -1;
+            }
+        }
+
+        @Override
+        public ParcelFileDescriptor getPermissionInvalidationCacheFd() {
+            if (!android.os.binder.flags.Flags.invalidatePermissionCacheFix()) {
+                return null;
+            }
+            try {
+                PackageManagerInternal pmi = LocalServices.getService(PackageManagerInternal.class);
+                return pmi.getPermissionInvalidationCacheFd();
+            } catch (IOException e) {
+                throw new IllegalStateException("Failed to get permission cache FD", e);
             }
         }
     }
@@ -7217,7 +7641,12 @@ public class ActivityManagerService extends IActivityManager.Stub
             return FAKE_TEMP_ALLOW_LIST_ITEM;
         }
         final Pair<Long, FgsTempAllowListItem> entry = mFgsStartTempAllowList.get(uid);
-        return entry == null ? null : entry.second;
+        if (entry != null) {
+            return entry.second;
+        }
+        final Pair<Long, FgsTempAllowListItem> bootEntry =
+                mFgsBootCompletedStartTempAllowList.get(uid);
+        return bootEntry != null ? bootEntry.second : null;
     }
 
     private static class GetBackgroundStartPrivilegesFunctor implements Consumer<ProcessRecord> {
@@ -7514,6 +7943,8 @@ public class ActivityManagerService extends IActivityManager.Stub
             final int modeFlags, int userId) {
         enforceNotIsolatedCaller("grantUriPermission");
         GrantUri grantUri = new GrantUri(userId, uri, modeFlags);
+        final int callingUid;
+        final int callingUserId;
         synchronized (mGlobalLock) {
             final ProcessRecord r = getRecordForAppLOSP(caller);
             if (r == null) {
@@ -7524,22 +7955,29 @@ public class ActivityManagerService extends IActivityManager.Stub
             if (targetPkg == null) {
                 throw new IllegalArgumentException("null target");
             }
-            final int callingUserId = UserHandle.getUserId(r.uid);
-            if (mPackageManagerInt.filterAppAccess(targetPkg, r.uid, callingUserId)) {
+            callingUid = r.uid;
+            callingUserId = UserHandle.getUserId(r.uid);
+            if (getPackageManagerInternal().filterAppAccess(targetPkg, r.uid, callingUserId)) {
                 return;
             }
+        }
 
-            Preconditions.checkFlagsArgument(modeFlags, Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-                    | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
+        Preconditions.checkFlagsArgument(modeFlags, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PREFIX_URI_PERMISSION);
 
-            final Intent intent = new Intent();
-            intent.setData(ContentProvider.maybeAddUserId(uri, userId));
-            intent.setFlags(modeFlags);
+        final Intent intent = new Intent();
+        intent.setData(ContentProvider.maybeAddUserId(uri, userId));
+        intent.setFlags(modeFlags);
 
-            final NeededUriGrants needed = mUgmInternal.checkGrantUriPermissionFromIntent(intent,
-                    r.uid, targetPkg, callingUserId);
+        // Carefully collect grants without holding mGlobalLock. Resolving dynamic URI permissions
+        // or launching target ContentProviders (e.g. checkContentProviderUriPermission) can block
+        // for several seconds, which starves mGlobalLock and triggers Watchdog timeouts.
+        final NeededUriGrants needed = mUgmInternal.checkGrantUriPermissionFromIntent(intent,
+                callingUid, targetPkg, callingUserId);
+
+        synchronized (mGlobalLock) {
             mUgmInternal.grantUriPermissionUncheckedFromIntent(needed, null);
         }
     }
@@ -7716,7 +8154,10 @@ public class ActivityManagerService extends IActivityManager.Stub
         return AppGlobals.getPackageManager();
     }
 
-    @VisibleForTesting
+    /**
+     * Returns the PackageManagerInternal. Used by classes hosted by {@link ActivityManagerService}.
+     */
+    @VisibleForTesting(visibility = VisibleForTesting.Visibility.PACKAGE)
     public PackageManagerInternal getPackageManagerInternal() {
         // Intentionally hold no locks: in case of race conditions, the mPackageManagerInt will
         // be set to the same value anyway.
@@ -7771,7 +8212,10 @@ public class ActivityManagerService extends IActivityManager.Stub
     }
 
     public void appNotResponding(final String reason, boolean isContinuousAnr) {
-        TimeoutRecord timeoutRecord = TimeoutRecord.forApp("App requested: " + reason);
+        final TimeoutRecord timeoutRecord = mTimeoutRecordTracker.getOrCreateTimeoutRecord(
+                TimeoutRecord.NO_ORIGINATION_ID,
+                AnrTypes.ANR_TYPE_APP_TRIGGERED, SystemClock.uptimeMillis());
+        timeoutRecord.setReason("App requested: " + reason);
         final int callingPid = Binder.getCallingPid();
 
         timeoutRecord.mLatencyTracker.waitingOnPidLockStarted();
@@ -7806,7 +8250,7 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
     }
 
-    void startPersistentApps(int matchFlags) {
+    void startPersistentApps(long matchFlags) {
         if (mFactoryTest == FactoryTest.FACTORY_TEST_LOW_LEVEL) return;
 
         synchronized (mGlobalLock) {
@@ -7843,7 +8287,8 @@ public class ActivityManagerService extends IActivityManager.Stub
             boolean stable) {
         traceBegin(Trace.TRACE_TAG_ACTIVITY_MANAGER, "getContentProvider: ", name);
         try {
-            return mCpHelper.getContentProvider(caller, callingPackage, name, userId, stable);
+            return mCpHelper.getContentProvider(caller, callingPackage, name, userId, stable,
+                    Binder.getCallingUid(), Binder.getCallingPid());
         } finally {
             Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
         }
@@ -7854,7 +8299,8 @@ public class ActivityManagerService extends IActivityManager.Stub
             String name, int userId, IBinder token, String tag) {
         traceBegin(Trace.TRACE_TAG_ACTIVITY_MANAGER, "getContentProviderExternal: ", name);
         try {
-            return mCpHelper.getContentProviderExternal(name, userId, token, tag);
+            return mCpHelper.getContentProviderExternal(name, userId, token, tag,
+                    Binder.getCallingUid(), Binder.getCallingPid());
         } finally {
             Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
         }
@@ -7919,7 +8365,8 @@ public class ActivityManagerService extends IActivityManager.Stub
             Trace.traceBegin(Trace.TRACE_TAG_ACTIVITY_MANAGER, sb.toString());
         }
         try {
-            mCpHelper.publishContentProviders(caller, providers);
+            mCpHelper.publishContentProviders(caller, providers, Binder.getCallingUid(),
+                    Binder.getCallingPid());
         } finally {
             Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
         }
@@ -8118,7 +8565,7 @@ public class ActivityManagerService extends IActivityManager.Stub
         final Uri uri = Uri.parse(uriString);
         String name = uri.getAuthority();
         ContentProviderHolder cph = mCpHelper.getContentProviderExternalUnchecked(name, null,
-                Binder.getCallingUid(), "*opencontent*", userId);
+                Binder.getCallingUid(), Binder.getCallingPid(), "*opencontent*", userId);
         ParcelFileDescriptor pfd = null;
         if (cph != null) {
             try {
@@ -8249,13 +8696,35 @@ public class ActivityManagerService extends IActivityManager.Stub
         mActivityTaskManager.resumeAppSwitches();
     }
 
+    /**
+     * Configures the system to debug a specific application package.
+     *
+     * @param packageName The name of the package to be debugged. If {@code null}, clears the
+     *                    current debugging configuration.
+     * @param waitForDebugger If {@code true}, the system will suspend the application process
+     *                        startup until a debugger is attached.
+     * @param persistent If {@code true}, this setting is written to System settings and persists
+     *                   across reboots.
+     */
     public void setDebugApp(String packageName, boolean waitForDebugger,
             boolean persistent) {
-        setDebugApp(packageName, waitForDebugger, persistent, false);
+        setDebugApp(packageName, waitForDebugger, persistent, false, Process.INVALID_UID);
     }
 
+    /**
+     * Inner helper to configure debugging settings for an application package.
+     *
+     * @param packageName The name of the package to be debugged. If {@code null}, clears the
+     *                    current debugging configuration.
+     * @param waitForDebugger If {@code true}, the system will suspend the application process
+     *                        startup until a debugger is attached.
+     * @param persistent If {@code true}, this setting is written to System settings and persists
+     *                   across reboots.
+     * @param suspendUponWait If {@code true}, the primary thread will suspend upon waiting.
+     * @param uid The UID of the process to debug, or {@link Process#INVALID_UID} for any UID.
+     */
     private void setDebugApp(String packageName, boolean waitForDebugger,
-            boolean persistent, boolean suspendUponWait) {
+            boolean persistent, boolean suspendUponWait, int uid) {
         enforceCallingPermission(android.Manifest.permission.SET_DEBUG_APP,
                 "setDebugApp()");
 
@@ -8278,11 +8747,13 @@ public class ActivityManagerService extends IActivityManager.Stub
                 if (!persistent) {
                     mOrigDebugApp = mDebugApp;
                     mOrigWaitForDebugger = mWaitForDebugger;
+                    mOrigDebugUid = mDebugUid;
                 }
                 mDebugApp = packageName;
                 mWaitForDebugger = waitForDebugger;
                 mSuspendUponWait = suspendUponWait;
                 mDebugTransient = !persistent;
+                mDebugUid = uid;
                 if (packageName != null) {
                     forceStopPackageLocked(packageName, -1, false, false, true, true,
                             false, false, UserHandle.USER_ALL, "set debug app");
@@ -8657,10 +9128,34 @@ public class ActivityManagerService extends IActivityManager.Stub
         return new ArrayList<>(SystemConfig.getInstance().getBugreportWhitelistedPackages());
     }
 
+    @Override
     public void registerProcessObserver(IProcessObserver observer) {
-        enforceCallingPermission(android.Manifest.permission.SET_ACTIVITY_WATCHER,
+        registerProcessObserverInternal(observer, ActivityManager.PROCESS_OBSERVER_DEFAULT,
                 "registerProcessObserver()");
-        mProcessList.registerProcessObserver(observer);
+    }
+
+    /**
+     * Registers a ProcessObserver with a bitmask of events to observe.
+     * If the observer is already registered, calling this method updates its registered event mask.
+     *
+     * @param observer The ProcessObserver implementation to register.
+     * @param which    A bitmask of events to observe. See ActivityManager.PROCESS_OBSERVER_*.
+     */
+    @Override
+    public void registerProcessObserverForEvents(IProcessObserver observer,
+            @ProcessObserverFlags int which) {
+        registerProcessObserverInternal(observer, which, "registerProcessObserverForEvents()");
+    }
+
+    private void registerProcessObserverInternal(IProcessObserver observer,
+            @ProcessObserverFlags int which, String callerMethod) {
+        enforceCallingPermission(android.Manifest.permission.SET_ACTIVITY_WATCHER, callerMethod);
+        Preconditions.checkArgument(observer != null, "observer must not be null");
+        if (which == 0 || (which & ~ActivityManager.PROCESS_OBSERVER_ALL_FLAGS) != 0) {
+            throw new IllegalArgumentException("Invalid process observer flags: 0x"
+                    + Integer.toHexString(which));
+        }
+        mProcessList.registerProcessObserver(observer, which);
     }
 
     @Override
@@ -9090,8 +9585,8 @@ public class ActivityManagerService extends IActivityManager.Stub
                     Slog.d("UI_FIFO", "Set RenderThread tid " + tid + " for pid " + pid);
                 }
                 // promote to FIFO now
-                if (proc.getCurrentSchedulingGroup() == SCHED_GROUP_TOP_APP) {
-                    if (DEBUG_OOM_ADJ) Slog.d("UI_FIFO", "Promoting " + tid + "out of band");
+                if (proc.getSchedGroup() == SCHED_GROUP_TOP_APP) {
+                    if (DEBUG_OOM_ADJ) Slog.d("UI_FIFO", "Promoting " + tid + " out of band");
                     if (proc.useFifoUiScheduling()) {
                         setThreadScheduler(proc.getRenderThreadTid(),
                                 SCHED_FIFO | SCHED_RESET_ON_FORK, 1);
@@ -9463,7 +9958,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                         final int adj = proc.getSetAdj();
                         if (adj > belowAdj && !proc.isKilledByAm()) {
                             proc.killLocked(reason, ApplicationExitInfo.REASON_PERMISSION_CHANGE,
-                                    true);
+                                    ApplicationExitInfo.SUBREASON_UNKNOWN, true);
                             killed = true;
                         }
                     }
@@ -9676,6 +10171,11 @@ public class ActivityManagerService extends IActivityManager.Stub
     public void systemReady(final Runnable goingCallback, @NonNull TimingsTraceAndSlog t) {
         t.traceBegin("PhaseActivityManagerReady");
         mSystemServiceManager.preSystemReady();
+        // Register the process-state perfetto data source: a tracing session
+        // enabling "android.process_state" gets one AndroidProcessStateSnapshot dump of
+        // every process's state and one AndroidFreezerStateSnapshot dump of
+        // every frozen process's state when the trace stops.
+        ProcessStateDataSource.register(this);
         synchronized(this) {
             if (mSystemReady) {
                 // If we're done calling all the receivers, run the next "boot phase" passed in
@@ -9696,6 +10196,7 @@ public class ActivityManagerService extends IActivityManager.Stub
             mAppOpsService.systemReady();
             mProcessList.onSystemReady();
             mAppRestrictionController.onSystemReady();
+            ManifestMemoryBudgets.initialize(mContext);
             mMemoryLimiter.onSystemReady();
             mSystemReady = true;
             t.traceEnd();
@@ -10066,6 +10567,16 @@ public class ActivityManagerService extends IActivityManager.Stub
                         : ServerProtoEnums.ERROR_SOURCE_UNKNOWN;
         int uid = (r != null) ? r.uid : -1;
         int pid = (r != null) ? r.getPid() : -1;
+        int installerUid = Process.INVALID_UID;
+        boolean isInstalledByRegisteredAppStore = false;
+        if (r != null && r.info != null && r.info.packageName != null
+                && mPackageManagerInt != null) {
+            installerUid = mPackageManagerInt.getPackageInstallerUid(
+                    r.info.packageName, r.userId);
+            isInstalledByRegisteredAppStore =
+                    mPackageManagerInt.isUidRegisteredAppStore(installerUid);
+        }
+
         FrameworkStatsLog.write(FrameworkStatsLog.APP_CRASH_OCCURRED,
                 uid,
                 eventType,
@@ -10104,7 +10615,9 @@ public class ActivityManagerService extends IActivityManager.Stub
                 incrementalMetrics != null ? incrementalMetrics.getLastReadErrorNumber()
                         : 0,
                 incrementalMetrics != null ? incrementalMetrics.getTotalDelayedReadsDurationMillis()
-                        : -1
+                        : -1,
+                isInstalledByRegisteredAppStore,
+                installerUid
         );
 
         if (eventType.equals("native_crash")) {
@@ -10626,6 +11139,15 @@ public class ActivityManagerService extends IActivityManager.Stub
             sb.append("DefaultScreen-State: ").append(Display.stateToString(displayManager
                 .getDisplay(DEFAULT_DISPLAY).getState())).append("\n");
         }
+
+        final DisplayManagerInternal dmi = LocalServices.getService(DisplayManagerInternal.class);
+        if (dmi != null) {
+            int externalDisplayCount = dmi.getExternalDisplayCountInTopology();
+            if (externalDisplayCount > 0) {
+                sb.append("External-Displays-In-Topology: ")
+                        .append(externalDisplayCount).append("\n");
+            }
+        }
         KeyguardManager keyguardManager = mContext.getSystemService(KeyguardManager.class);
         if (keyguardManager != null) {
             sb.append("Keyguard-Locked: ").append(keyguardManager.isKeyguardLocked()).append("\n");
@@ -10722,19 +11244,8 @@ public class ActivityManagerService extends IActivityManager.Stub
 
                 if (shouldAddLogs) {
                     sb.append("\n");
-                    if (Flags.limitLogcatCollection()) {
-                        LogcatFetcher.appendLogcatLogs(sb, dropboxMaxSize -  sb.length(),
-                                errorTimestamp, logcatLines, kernelLogLines);
-                    } else {
-                        if (logcatLines > 0) {
-                            fetchLogcatBuffers(sb, logcatLines, LOGCAT_TIMEOUT_SEC,
-                                    List.of("events", "system", "main", "crash"));
-                        }
-                        if (kernelLogLines > 0) {
-                            fetchLogcatBuffers(sb, kernelLogLines, LOGCAT_TIMEOUT_SEC / 2,
-                                    List.of("kernel"));
-                        }
-                    }
+                    LogcatFetcher.appendLogcatLogs(sb, dropboxMaxSize - sb.length(),
+                            errorTimestamp, logcatLines, kernelLogLines);
                 }
 
                 dbox.addText(dropboxTag, sb.toString());
@@ -10895,7 +11406,7 @@ public class ActivityManagerService extends IActivityManager.Stub
 
     @Override
     public void addApplicationStartInfoCompleteListener(
-            IApplicationStartInfoCompleteListener listener,
+            IApplicationStartInfoCompleteListener listener, String packageName,
             @CannotBeSpecialUser @UserIdInt int userId) {
         enforceNotIsolatedCaller("setApplicationStartInfoCompleteListener");
 
@@ -10904,12 +11415,21 @@ public class ActivityManagerService extends IActivityManager.Stub
             throw new IllegalArgumentException("Unsupported userId");
         }
 
+        Preconditions.checkStringNotEmpty(packageName, "packageName cannot be empty");
+
         final int callingUid = Binder.getCallingUid();
         mUserController.handleIncomingUser(Binder.getCallingPid(), callingUid, userId, true,
                 ALLOW_NON_FULL, "addApplicationStartInfoCompleteListener", null);
 
-        mProcessList.getAppStartInfoTracker().addStartInfoCompleteListener(listener,
-                UserHandle.getUid(userId, UserHandle.getAppId(callingUid)));
+        // Make sure calling uid has permission to access the package's data.
+        final int uid = enforceDumpPermissionForPackage(packageName, userId, callingUid,
+                "addApplicationStartInfoCompleteListener");
+        if (uid == INVALID_UID) {
+            return;
+        }
+
+        mProcessList.getAppStartInfoTracker().addStartInfoCompleteListener(
+                listener, uid, packageName);
     }
 
 
@@ -10943,31 +11463,35 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
 
         final int callingUid = Binder.getCallingUid();
-        mUserController.handleIncomingUser(Binder.getCallingPid(), callingUid, userId, true,
+        final int callingPid = Binder.getCallingPid();
+        mUserController.handleIncomingUser(callingPid, callingUid, userId, true,
                 ALLOW_NON_FULL, "addStartInfoTimestamp", null);
 
-        addStartInfoTimestampInternal(key, timestampNs, userId, callingUid);
+        addStartInfoTimestampInternal(key, timestampNs, userId, callingUid, callingPid);
     }
 
     @Override
     public void reportStartInfoViewTimestamps(long renderThreadDrawStartTimeNs,
             long framePresentedTimeNs) {
-        int callingUid = Binder.getCallingUid();
-        int userId = UserHandle.getUserId(callingUid);
+        final int callingUid = Binder.getCallingUid();
+        final int callingPid = Binder.getCallingPid();
+        final int userId = UserHandle.getUserId(callingUid);
         addStartInfoTimestampInternal(
                 ApplicationStartInfo.START_TIMESTAMP_INITIAL_RENDERTHREAD_FRAME,
-                renderThreadDrawStartTimeNs, userId, callingUid);
+                renderThreadDrawStartTimeNs, userId, callingUid, callingPid);
         addStartInfoTimestampInternal(
                 ApplicationStartInfo.START_TIMESTAMP_SURFACEFLINGER_COMPOSITION_COMPLETE,
-                framePresentedTimeNs, userId, callingUid);
+                framePresentedTimeNs, userId, callingUid, callingPid);
     }
 
-    private void addStartInfoTimestampInternal(int key, long timestampNs, int userId, int uid) {
+    private void addStartInfoTimestampInternal(
+            int key, long timestampNs, int userId, int uid, int pid) {
         mProcessList.getAppStartInfoTracker().addTimestampToStart(
                 Settings.getPackageNameForUid(mContext, uid),
                 UserHandle.getUid(userId, UserHandle.getAppId(uid)),
                 timestampNs,
-                key);
+                key,
+                pid);
     }
 
     @Override
@@ -11017,67 +11541,6 @@ public class ActivityManagerService extends IActivityManager.Stub
                 Binder.getCallingPid(), state);
     }
 
-    /**
-     * Retrieves logs from specified logcat buffers and appends them to a StringBuilder
-     * in the supplied order. The method executes a logcat command to fetch specific
-     * log entries from the supplied buffers.
-     *
-     * @param sb the StringBuilder to append the logcat output to.
-     * @param lines the number of lines to retrieve.
-     * @param timeout the maximum allowed time in seconds for logcat to run before being terminated.
-     * @param buffers the list of log buffers from which to retrieve logs.
-     */
-    private static void fetchLogcatBuffers(StringBuilder sb, int lines,
-            int timeout, List<String> buffers) {
-
-        if (buffers.size() == 0 || lines <= 0 || timeout <= 0) {
-            return;
-        }
-
-        List<String> command = new ArrayList<>(10 + (2 * buffers.size()));
-        // Time out after 10s of inactivity, but kill logcat with SEGV
-        // so we can investigate why it didn't finish.
-        command.add("/system/bin/timeout");
-        command.add("-i");
-        command.add("-s");
-        command.add("SEGV");
-        command.add(timeout + "s");
-
-        // Merge several logcat streams, and take the last N lines.
-        command.add("/system/bin/logcat");
-        command.add("-v");
-        // This adds a timestamp and thread info to each log line.
-        // Also change the timestamps to use UTC time.
-        command.add("threadtime,UTC");
-        for (String buffer : buffers) {
-            command.add("-b");
-            command.add(buffer);
-        }
-        // Limit the output to the last N lines.
-        command.add("-t");
-        command.add(String.valueOf(lines));
-
-        try {
-            java.lang.Process proc =
-                    new ProcessBuilder(command).redirectErrorStream(true).start();
-
-            // Close the output stream immediately as we do not send input to the process.
-            try {
-                proc.getOutputStream().close();
-            } catch (IOException e) {
-            }
-
-            try (InputStreamReader reader = new InputStreamReader(proc.getInputStream())) {
-                char[] buffer = new char[8192];
-                int numRead;
-                while ((numRead = reader.read(buffer, 0, buffer.length)) > 0) {
-                    sb.append(buffer, 0, numRead);
-                }
-            }
-        } catch (IOException e) {
-            Slog.e(TAG, "Error running logcat", e);
-        }
-    }
 
     /**
      * Check if the calling process has the permission to dump given package,
@@ -11257,14 +11720,15 @@ public class ActivityManagerService extends IActivityManager.Stub
             }
         }
 
-        if (Flags.memoryLimiterEnable()) {
-            pw.println(TICK);
-            mMemoryLimiter.dump(pw);
-        }
+        pw.println(TICK);
+        mMemoryLimiter.dump(pw);
 
         // No need to hold the lock.
         pw.println(TICK);
         AnrTimer.dump(pw, false);
+
+        pw.println(TICK);
+        this.mTimeoutRecordTracker.dump(pw);
 
         // We drop the lock here because we can't call dumpWithClient() with the lock held;
         // if the caller wants a consistent state for the !dumpClient case, it can call this
@@ -11348,6 +11812,10 @@ public class ActivityManagerService extends IActivityManager.Stub
                 pw.println(
                         "-------------------------------------------------------------------------------");
                 mProcessList.mAppExitInfoTracker.dumpHistoryProcessExitInfo(pw, dumpPackage);
+                pw.println(
+                        "--------------------------------------------------"
+                        + "-----------------------------");
+                mProcessStateInfoMap.dump(pw, "  ");
             }
             if (dumpPackage == null) {
                 pw.println();
@@ -11401,6 +11869,9 @@ public class ActivityManagerService extends IActivityManager.Stub
     private void doDump(FileDescriptor fd, PrintWriter pw, String[] args, boolean useProto) {
         if (!DumpUtils.checkDumpAndUsageStatsPermission(mContext, TAG, pw)) return;
 
+        // TODO: b/492052422 - Use IndentingPrintWriter for all the dump methods.
+        final IndentingPrintWriter ipw = (pw instanceof IndentingPrintWriter)
+                ? (IndentingPrintWriter) pw : new IndentingPrintWriter(pw, "  ");
         boolean dumpAll = false;
         boolean dumpClient = false;
         boolean dumpCheckin = false;
@@ -11651,8 +12122,13 @@ public class ActivityManagerService extends IActivityManager.Stub
                     }
                 }
             } else if ("oom".equals(cmd) || "o".equals(cmd)) {
-                synchronized (mGlobalLock) {
-                    mProcessList.dumpOomLocked(fd, pw, false, args, opti, true, dumpPackage, true);
+                ipw.increaseIndent();
+                try {
+                    synchronized (mGlobalLock) {
+                        mProcessList.dumpOomLocked(ipw, false, dumpPackage);
+                    }
+                } finally {
+                    ipw.decreaseIndent();
                 }
             } else if ("lmk".equals(cmd)) {
                 synchronized (mGlobalLock) {
@@ -11660,7 +12136,10 @@ public class ActivityManagerService extends IActivityManager.Stub
                 }
             } else if ("lru".equals(cmd)) {
                 synchronized (mGlobalLock) {
-                    mProcessList.dumpLruLocked(pw, dumpPackage, null);
+                    ipw.println("ACTIVITY MANAGER LRU PROCESSES (dumpsys activity lru)");
+                    ipw.increaseIndent();
+                    mProcessList.dumpLruLocked(ipw, dumpPackage);
+                    ipw.decreaseIndent();
                 }
             } else if ("permissions".equals(cmd) || "perm".equals(cmd)) {
                 dumpPermissions(fd, pw, args, opti, true, dumpPackage);
@@ -11730,6 +12209,12 @@ public class ActivityManagerService extends IActivityManager.Stub
                 mCachedAppOptimizer.dump(pw);
             } else if ("timers".equals(cmd)) {
                 AnrTimer.dump(pw, true);
+                pw.println("-- ActivityManagerService TimeoutRecords --");
+                pw.println();
+                mTimeoutRecordTracker.dump(pw);
+                pw.println("-- Watchdog TimeoutRecords --");
+                pw.println();
+                Watchdog.getInstance().dump(pw, null);
             } else if ("services".equals(cmd) || "s".equals(cmd)) {
                 if (dumpClient) {
                     ActiveServices.ServiceDumper dumper;
@@ -11760,6 +12245,8 @@ public class ActivityManagerService extends IActivityManager.Stub
                     opti++;
                 }
                 mProcessList.mAppExitInfoTracker.dumpHistoryProcessExitInfo(pw, dumpPackage);
+            } else if ("process-states".equals(cmd)) {
+                mProcessStateInfoMap.dump(pw, "");
             } else if ("component-alias".equals(cmd)) {
                 mComponentAliasResolver.dump(pw);
             } else {
@@ -11870,8 +12357,8 @@ public class ActivityManagerService extends IActivityManager.Stub
                             }
                             if (amt != 0) {
                                 pw.print(" ");
-                                pw.print(ProcessList.makeProcStateString(
-                                            i + ActivityManager.MIN_PROCESS_STATE));
+                                pw.print(ActivityManager.procStateToString(
+                                        i + ActivityManager.MIN_PROCESS_STATE));
                                 pw.print("=");
                                 TimeUtils.formatDuration(amt, pw);
                                 if ((ass.mLastState-ActivityManager.MIN_PROCESS_STATE) == i) {
@@ -11962,7 +12449,8 @@ public class ActivityManagerService extends IActivityManager.Stub
     }
 
     @GuardedBy("this")
-    boolean dumpActiveInstruments(PrintWriter pw, String dumpPackage, boolean needSep) {
+    boolean dumpActiveInstruments(@NonNull IndentingPrintWriter pw, String dumpPackage,
+            boolean needSep) {
         final int size = mActiveInstrumentation.size();
         if (size > 0) {
             boolean printed = false;
@@ -11976,13 +12464,25 @@ public class ActivityManagerService extends IActivityManager.Stub
                     if (needSep) {
                         pw.println();
                     }
-                    pw.println("  Active instrumentation:");
+                    pw.println("Active instrumentation:");
                     printed = true;
                     needSep = true;
                 }
-                pw.print("    Instrumentation #"); pw.print(i); pw.print(": ");
-                pw.println(ai);
-                ai.dump(pw, "      ");
+                pw.increaseIndent();
+                try {
+                    pw.print("Instrumentation #");
+                    pw.print(i);
+                    pw.print(": ");
+                    pw.println(ai);
+                    pw.increaseIndent();
+                    try {
+                        ai.dump(pw);
+                    } finally {
+                        pw.decreaseIndent();
+                    }
+                } finally {
+                    pw.decreaseIndent();
+                }
             }
         }
         return needSep;
@@ -11990,7 +12490,7 @@ public class ActivityManagerService extends IActivityManager.Stub
 
     @NeverCompile // Avoid size overhead of debugging code.
     @GuardedBy({"this", "mProcLock"})
-    void dumpOtherProcessesInfoLSP(FileDescriptor fd, PrintWriter pw,
+    void dumpOtherProcessesInfoLSP(FileDescriptor fd, @NonNull IndentingPrintWriter pw,
             boolean dumpAll, String dumpPackage, int dumpAppId, int numPers, boolean needSep) {
         if (dumpAll || dumpPackage != null) {
             final SparseArray<ProcessRecord> pidToProcess = new SparseArray<>();
@@ -12005,11 +12505,13 @@ public class ActivityManagerService extends IActivityManager.Stub
                     if (!printed) {
                         if (needSep) pw.println();
                         needSep = true;
-                        pw.println("  PID mappings:");
+                        pw.println("PID mappings:");
                         printed = true;
                     }
-                    pw.print("    PID #"); pw.print(mPidsSelfLocked.keyAt(i));
+                    pw.increaseIndent();
+                    pw.print("PID #"); pw.print(mPidsSelfLocked.keyAt(i));
                     pw.print(": "); pw.println(mPidsSelfLocked.valueAt(i));
+                    pw.decreaseIndent();
                 }
             }
 
@@ -12025,24 +12527,28 @@ public class ActivityManagerService extends IActivityManager.Stub
                     if (!printed) {
                         if (needSep) pw.println();
                         needSep = true;
-                        pw.println("  Active process infos:");
+                        pw.println("Active process infos:");
                         printed = true;
                     }
-                    pw.print("    Pinfo PID #"); pw.print(sActiveProcessInfoSelfLocked.keyAt(i));
+                    pw.increaseIndent();
+                    pw.print("Pinfo PID #"); pw.print(sActiveProcessInfoSelfLocked.keyAt(i));
                     pw.println(":");
-                    pw.print("      name="); pw.println(info.name);
+                    pw.increaseIndent();
+                    pw.print("name", info.name).println();
                     if (info.deniedPermissions != null) {
                         for (int j = 0; j < info.deniedPermissions.size(); j++) {
-                            pw.print("      deny: ");
+                            pw.print("deny: ");
                             pw.println(info.deniedPermissions.valueAt(j));
                         }
                     }
+                    pw.decreaseIndent();
+                    pw.decreaseIndent();
                 }
             }
         }
 
         if (dumpAll) {
-            mPhantomProcessList.dump(pw, "  ");
+            mPhantomProcessList.dump(pw);
         }
 
         if (mImportantProcesses.size() > 0) {
@@ -12057,11 +12563,13 @@ public class ActivityManagerService extends IActivityManager.Stub
                     if (!printed) {
                         if (needSep) pw.println();
                         needSep = true;
-                        pw.println("  Foreground Processes:");
+                        pw.println("Foreground Processes:");
                         printed = true;
                     }
-                    pw.print("    PID #"); pw.print(mImportantProcesses.keyAt(i));
-                            pw.print(": "); pw.println(mImportantProcesses.valueAt(i));
+                    pw.increaseIndent();
+                    pw.print("PID #"); pw.print(mImportantProcesses.keyAt(i));
+                    pw.print(": "); pw.println(mImportantProcesses.valueAt(i));
+                    pw.decreaseIndent();
                 }
             }
         }
@@ -12069,28 +12577,33 @@ public class ActivityManagerService extends IActivityManager.Stub
         if (mPersistentStartingProcesses.size() > 0) {
             if (needSep) pw.println();
             needSep = true;
-            pw.println("  Persisent processes that are starting:");
-            dumpProcessList(pw, this, mPersistentStartingProcesses, "    ",
+            pw.println("Persistent processes that are starting:");
+            pw.increaseIndent();
+            dumpProcessList(pw, mPersistentStartingProcesses,
                     "Starting Norm", "Restarting PERS", dumpPackage);
+            pw.decreaseIndent();
         }
 
         if (mProcessList.mRemovedProcesses.size() > 0) {
             if (needSep) pw.println();
             needSep = true;
-            pw.println("  Processes that are being removed:");
-            dumpProcessList(pw, this, mProcessList.mRemovedProcesses, "    ",
+            pw.println("Processes that are being removed:");
+            pw.increaseIndent();
+            dumpProcessList(pw, mProcessList.mRemovedProcesses,
                     "Removed Norm", "Removed PERS", dumpPackage);
+            pw.decreaseIndent();
         }
 
         if (mProcessesOnHold.size() > 0) {
             if (needSep) pw.println();
             needSep = true;
-            pw.println("  Processes that are on old until the system is ready:");
-            dumpProcessList(pw, this, mProcessesOnHold, "    ",
-                    "OnHold Norm", "OnHold PERS", dumpPackage);
+            pw.println("Processes that are on hold until the system is ready:");
+            pw.increaseIndent();
+            dumpProcessList(pw, mProcessesOnHold, "OnHold Norm", "OnHold PERS", dumpPackage);
+            pw.decreaseIndent();
         }
 
-        needSep = mAppErrors.dumpLPr(fd, pw, needSep, dumpPackage);
+        needSep = mAppErrors.dumpLPr(pw, needSep, dumpPackage);
 
         needSep = mAtmInternal.dumpForProcesses(fd, pw, dumpAll, dumpPackage, dumpAppId, needSep,
                 mAppProfiler.getTestPssMode(), mWakefulness.get());
@@ -12098,24 +12611,26 @@ public class ActivityManagerService extends IActivityManager.Stub
         if (dumpAll && mProcessList.mPendingStarts.size() > 0) {
             if (needSep) pw.println();
             needSep = true;
-            pw.println("  mPendingStarts: ");
+            pw.println("mPendingStarts: ");
+            pw.increaseIndent();
             for (int i = 0, len = mProcessList.mPendingStarts.size(); i < len; ++i ) {
-                pw.println("    " + mProcessList.mPendingStarts.keyAt(i) + ": "
+                pw.println(mProcessList.mPendingStarts.keyAt(i) + ": "
                         + mProcessList.mPendingStarts.valueAt(i));
             }
+            pw.decreaseIndent();
         }
         if (dumpAll) {
             mUidObserverController.dump(pw, dumpPackage);
 
-            pw.println("  mDeviceIdleAllowlist=" + Arrays.toString(mDeviceIdleAllowlist));
-            pw.println("  mDeviceIdleExceptIdleAllowlist="
+            pw.println("mDeviceIdleAllowlist=" + Arrays.toString(mDeviceIdleAllowlist));
+            pw.println("mDeviceIdleExceptIdleAllowlist="
                     + Arrays.toString(mDeviceIdleExceptIdleAllowlist));
-            pw.println("  mDeviceIdleTempAllowlist=" + Arrays.toString(mDeviceIdleTempAllowlist));
+            pw.println("mDeviceIdleTempAllowlist=" + Arrays.toString(mDeviceIdleTempAllowlist));
             if (mPendingTempAllowlist.size() > 0) {
-                pw.println("  mPendingTempAllowlist:");
+                pw.println("mPendingTempAllowlist:");
+                pw.increaseIndent();
                 for (int i = 0, size = mPendingTempAllowlist.size(); i < size; i++) {
                     PendingTempAllowlist ptw = mPendingTempAllowlist.valueAt(i);
-                    pw.print("    ");
                     UserHandle.formatUid(pw, ptw.targetUid);
                     pw.print(": ");
                     TimeUtils.formatDuration(ptw.duration, pw);
@@ -12126,31 +12641,42 @@ public class ActivityManagerService extends IActivityManager.Stub
                     pw.print(" ");
                     pw.print(ptw.reasonCode);
                     pw.print(" ");
-                    pw.print(ptw.callingUid);
+                    pw.println(ptw.callingUid);
                 }
+                pw.decreaseIndent();
             }
-            pw.println("  mFgsStartTempAllowList:");
             final long currentTimeNow = System.currentTimeMillis();
             final long tempAllowlistCurrentTime = SystemClock.uptimeMillis();
-            mFgsStartTempAllowList.forEach((uid, entry) -> {
-                pw.print("    " + UserHandle.formatUid(uid) + ": ");
-                entry.second.dump(pw);
-                pw.print(" expiration=");
-                // Convert entry.mExpirationTime, which is an elapsed time since boot,
-                // to a time since epoch (i.e. System.currentTimeMillis()-based time.)
-                final long expirationInCurrentTime =
-                        currentTimeNow - tempAllowlistCurrentTime + entry.first;
-                TimeUtils.dumpTimeWithDelta(pw, expirationInCurrentTime, currentTimeNow);
-                pw.println();
-            });
+            BiConsumer<Integer, Pair<Long, FgsTempAllowListItem>> dumpFgsTempAllowList =
+                    (uid, entry) -> {
+                        pw.print(UserHandle.formatUid(uid) + ": ");
+                        entry.second.dump(pw);
+                        pw.print(" expiration=");
+                        // Convert entry.mExpirationTime, which is an elapsed time since boot,
+                        // to a time since epoch (i.e. System.currentTimeMillis()-based time.)
+                        final long expirationInCurrentTime =
+                                currentTimeNow - tempAllowlistCurrentTime + entry.first;
+                        TimeUtils.dumpTimeWithDelta(pw, expirationInCurrentTime, currentTimeNow);
+                        pw.println();
+                    };
+            pw.println("mFgsStartTempAllowList:");
+            pw.increaseIndent();
+            mFgsStartTempAllowList.forEach(dumpFgsTempAllowList);
+            pw.decreaseIndent();
+            pw.println("mFgsBootCompletedStartTempAllowList:");
+            pw.increaseIndent();
+            mFgsBootCompletedStartTempAllowList.forEach(dumpFgsTempAllowList);
+            pw.decreaseIndent();
 
             if (!mProcessList.mAppsInBackgroundRestricted.isEmpty()) {
-                pw.println("  Processes that are in background restricted:");
+                pw.println("Processes that are in background restricted:");
+                pw.increaseIndent();
                 for (int i = 0, size = mProcessList.mAppsInBackgroundRestricted.size();
                         i < size; i++) {
-                    pw.println(String.format("%s #%2d: %s", "    ", i,
+                    pw.println(String.format(" #%2d: %s", i,
                             mProcessList.mAppsInBackgroundRestricted.valueAt(i).toString()));
                 }
+                pw.decreaseIndent();
             }
         }
         if (mDebugApp != null || mOrigDebugApp != null || mDebugTransient
@@ -12161,7 +12687,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                     pw.println();
                     needSep = false;
                 }
-                pw.println("  mDebugApp=" + mDebugApp + "/orig=" + mOrigDebugApp
+                pw.println("mDebugApp=" + mDebugApp + "/orig=" + mOrigDebugApp
                         + " mDebugTransient=" + mDebugTransient
                         + " mOrigWaitForDebugger=" + mOrigWaitForDebugger);
             }
@@ -12175,7 +12701,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                     pw.println();
                     needSep = false;
                 }
-                pw.println("  mTrackAllocationApp=" + mTrackAllocationApp);
+                pw.println("mTrackAllocationApp=" + mTrackAllocationApp);
             }
         }
         needSep = mAppProfiler.dumpProfileDataLocked(pw, dumpPackage, needSep);
@@ -12185,43 +12711,45 @@ public class ActivityManagerService extends IActivityManager.Stub
                     pw.println();
                     needSep = false;
                 }
-                pw.println("  mNativeDebuggingApp=" + mNativeDebuggingApp);
+                pw.println("mNativeDebuggingApp=" + mNativeDebuggingApp);
             }
         }
         if (dumpPackage == null) {
             if (mAlwaysFinishActivities) {
-                pw.println("  mAlwaysFinishActivities=" + mAlwaysFinishActivities);
+                pw.println("mAlwaysFinishActivities=" + mAlwaysFinishActivities);
             }
             if (mAllowSpecifiedFifoScheduling) {
-                pw.println("  mAllowSpecifiedFifoScheduling=true");
+                pw.println("mAllowSpecifiedFifoScheduling=true");
             }
             if (dumpAll) {
-                pw.println("  Total persistent processes: " + numPers);
-                pw.println("  mProcessesReady=" + mProcessesReady
+                pw.println("Total persistent processes: " + numPers);
+                pw.println("mProcessesReady=" + mProcessesReady
                         + " mSystemReady=" + mSystemReady
                         + " mBooted=" + mBooted
                         + " mFactoryTest=" + mFactoryTest);
-                pw.println("  mBooting=" + mBooting
+                pw.println("mBooting=" + mBooting
                         + " mCallFinishBooting=" + mCallFinishBooting
                         + " mBootAnimationComplete=" + mBootAnimationComplete);
-                pw.print("  mLastPowerCheckUptime=");
+                pw.print("mLastPowerCheckUptime=");
                         TimeUtils.formatDuration(mLastPowerCheckUptime, pw);
                         pw.println("");
                 mOomAdjuster.dumpSequenceNumbersLocked(pw);
                 mOomAdjuster.dumpProcCountsLocked(pw);
                 mAppProfiler.dumpMemoryLevelsLocked(pw);
                 long now = SystemClock.uptimeMillis();
-                pw.print("  mLastIdleTime=");
+                pw.print("mLastIdleTime=");
                         TimeUtils.formatDuration(now, mLastIdleTime, pw);
                         pw.println();
 
                 pw.println();
-                pw.println("  ServiceManager statistics:");
-                ServiceManager.sStatLogger.dump(pw, "    ");
+                pw.println("ServiceManager statistics:");
+                pw.increaseIndent();
+                ServiceManager.sStatLogger.dump(pw);
+                pw.decreaseIndent();
                 pw.println();
             }
         }
-        pw.println("  mForceBackgroundCheck=" + mForceBackgroundCheck);
+        pw.println("mForceBackgroundCheck=" + mForceBackgroundCheck);
     }
 
     private void dumpUsers(PrintWriter pw) {
@@ -12519,45 +13047,43 @@ public class ActivityManagerService extends IActivityManager.Stub
                 }
             }
         }
-        if (android.app.privatecompute.flags.Flags.enableAllowComponentAccess()) {
-            PackageManagerInternal pmInternal = getPackageManagerInternal();
-            int userId = mUserController.getCurrentUserId();
-            IndentingPrintWriter ipw = new IndentingPrintWriter(pw, "  ");
-            if (dumpPackage != null) {
-                // Fast path: Check specific package
-                AllowComponentAccessPolicyInfo policy =
-                        pmInternal.getAllowComponentAccessPolicyInfo(dumpPackage, userId);
+        PackageManagerInternal pmInternal = getPackageManagerInternal();
+        int userId = mUserController.getCurrentUserId();
+        IndentingPrintWriter ipw = new IndentingPrintWriter(pw, "  ");
+        if (dumpPackage != null) {
+            // Fast path: Check specific package
+            AllowComponentAccessPolicyInfo policy =
+                    pmInternal.getAllowComponentAccessPolicyInfo(dumpPackage, userId);
+            if (policy != null) {
+                if (printed) pw.println();
+                ipw.increaseIndent();
+                ipw.println("App declared allow associations (Manifest):");
+                printManifestPolicyLocked(ipw, dumpPackage, policy);
+                ipw.decreaseIndent();
+                printed = true;
+            }
+        } else if (dumpAll) {
+            // Slow path: Check all packages
+            boolean printedHeader = false;
+            List<ApplicationInfo> apps =
+                    pmInternal.getInstalledApplications(0, userId, SYSTEM_UID);
+            final int size = apps.size();
+            for (int i = 0; i < size; i++) {
+                String pkg = apps.get(i).packageName;
+                var policy = pmInternal.getAllowComponentAccessPolicyInfo(pkg, userId);
                 if (policy != null) {
-                    if (printed) pw.println();
-                    ipw.increaseIndent();
-                    ipw.println("App declared allow associations (Manifest):");
-                    printManifestPolicyLocked(ipw, dumpPackage, policy);
-                    ipw.decreaseIndent();
-                    printed = true;
-                }
-            } else if (dumpAll) {
-                // Slow path: Check all packages
-                boolean printedHeader = false;
-                List<ApplicationInfo> apps =
-                        pmInternal.getInstalledApplications(0, userId, SYSTEM_UID);
-                final int size = apps.size();
-                for (int i = 0; i < size; i++) {
-                    String pkg = apps.get(i).packageName;
-                    var policy = pmInternal.getAllowComponentAccessPolicyInfo(pkg, userId);
-                    if (policy != null) {
-                        if (!printedHeader) {
-                            if (printed) pw.println();
-                            ipw.increaseIndent();
-                            ipw.println("App declared allow associations (Manifest):");
-                            printedHeader = true;
-                            printed = true;
-                        }
-                        printManifestPolicyLocked(ipw, pkg, policy);
+                    if (!printedHeader) {
+                        if (printed) pw.println();
+                        ipw.increaseIndent();
+                        ipw.println("App declared allow associations (Manifest):");
+                        printedHeader = true;
+                        printed = true;
                     }
+                    printManifestPolicyLocked(ipw, pkg, policy);
                 }
-                if (printedHeader) {
-                    ipw.decreaseIndent();
-                }
+            }
+            if (printedHeader) {
+                ipw.decreaseIndent();
             }
         }
         if (!printed) {
@@ -12598,19 +13124,16 @@ public class ActivityManagerService extends IActivityManager.Stub
         mUgmInternal.dump(pw, dumpAll, dumpPackage);
     }
 
-    private static int dumpProcessList(PrintWriter pw,
-            ActivityManagerService service, List list,
-            String prefix, String normalLabel, String persistentLabel,
-            String dumpPackage) {
+    private static int dumpProcessList(@NonNull IndentingPrintWriter pw,
+            List list, String normalLabel, String persistentLabel, String dumpPackage) {
         int numPers = 0;
         for (int i = list.size() - 1; i >= 0; i--) {
             ProcessRecord r = (ProcessRecord) list.get(i);
             if (dumpPackage != null && !dumpPackage.equals(r.info.packageName)) {
                 continue;
             }
-            pw.println(String.format("%s%s #%2d: %s",
-                    prefix, (r.isPersistent() ? persistentLabel : normalLabel),
-                    i, r.toString()));
+            pw.println(String.format("%s #%2d: %s",
+                    (r.isPersistent() ? persistentLabel : normalLabel), i, r.toString()));
             if (r.isPersistent()) {
                 numPers++;
             }
@@ -12625,12 +13148,63 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
     }
 
-    final void dumpGraphicsHardwareUsage(FileDescriptor fd,
-            PrintWriter pw, String[] args) {
-        ArrayList<ProcessRecord> procs = collectProcesses(pw, 0, false, args);
+    final void dumpGraphicsHardwareUsage(FileDescriptor fd, PrintWriter pw, String[] args) {
+        int targetUserId = UserHandle.USER_ALL;
+        ArrayList<String> innerArgsList = new ArrayList<>();
+
+        if (args != null) {
+            for (int i = 0; i < args.length; i++) {
+                String arg = args[i];
+                if ("--user".equals(arg) || "-u".equals(arg)) {
+                    if (i + 1 < args.length) {
+                        i++;
+                        String user = args[i];
+                        try {
+                            targetUserId = UserHandle.parseUserArg(user);
+                        } catch (IllegalArgumentException e) {
+                            pw.println("Invalid user id: " + user);
+                            return;
+                        }
+                        if (targetUserId == UserHandle.USER_CURRENT) {
+                            targetUserId = mUserController.getCurrentUserId();
+                        }
+                    } else {
+                        pw.println("Error: --user requires a user id, 'current', or 'all'");
+                        return;
+                    }
+                } else if ("-h".equals(arg) || "--help".equals(arg)) {
+                    pw.println("gfxinfo dump options: [-u|--user <USER_ID|current|all>] "
+                            + "[<package> [framestats] [reset]]");
+                    pw.println("  -u|--user: filter processes by user id, 'current', or 'all'");
+                    pw.println("             (default: all).");
+                    pw.println("  <package>: target package or process name to dump");
+                    pw.println("             (dumps all if omitted).");
+                    pw.println("  framestats: dump detailed per-frame timing statistics");
+                    pw.println("              (requires <package>).");
+                    pw.println("  reset: reset frame timing statistics after dumping");
+                    pw.println("         (requires <package>).");
+                    return;
+                } else {
+                    innerArgsList.add(arg);
+                }
+            }
+        }
+
+        String[] innerArgs = innerArgsList.toArray(new String[0]);
+        ArrayList<ProcessRecord> procs = collectProcesses(pw, 0, false, innerArgs);
         if (procs == null) {
-            pw.println("No process found for: " + args[0]);
+            pw.println("No process found for: " + (innerArgs.length > 0 ? innerArgs[0] : ""));
             return;
+        }
+
+        if (targetUserId != UserHandle.USER_ALL) {
+            final int resolvedUserId = targetUserId;
+            procs.removeIf(r -> r.userId != resolvedUserId);
+            if (procs.isEmpty()) {
+                pw.println("No process found for: " + (innerArgs.length > 0 ? innerArgs[0] : "")
+                        + " on user " + resolvedUserId);
+                return;
+            }
         }
 
         long uptime = SystemClock.uptimeMillis();
@@ -12638,17 +13212,29 @@ public class ActivityManagerService extends IActivityManager.Stub
         pw.println("Applications Graphics Acceleration Info:");
         pw.println("Uptime: " + uptime + " Realtime: " + realtime);
 
-        for (int i = procs.size() - 1 ; i >= 0 ; i--) {
+        for (int i = procs.size() - 1; i >= 0; i--) {
             ProcessRecord r = procs.get(i);
-            final int pid = r.getPid();
-            final IApplicationThread thread = r.getThread();
+            final int pid;
+            final IApplicationThread thread;
+            final boolean isFrozen;
+            synchronized (mProcLock) {
+                pid = r.getPid();
+                thread = r.getThread();
+                isFrozen = r.isFrozen();
+            }
             if (thread != null) {
-                pw.println("\n** Graphics info for pid " + pid + " [" + r.processName + "] **");
+                pw.println("\n** Graphics info for pid " + pid + " [" + r.processName + "] (user "
+                        + r.userId + ") **");
+                if (isFrozen) {
+                    pw.println("  Skipped: process is frozen");
+                    pw.flush();
+                    continue;
+                }
                 pw.flush();
                 try {
                     TransferPipe tp = new TransferPipe();
                     try {
-                        thread.dumpGfxInfo(tp.getWriteFd(), args);
+                        thread.dumpGfxInfo(tp.getWriteFd(), innerArgs);
                         tp.go(fd);
                     } finally {
                         tp.kill();
@@ -12672,13 +13258,23 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
 
         pw.println("Per-process Binder Cache Contents");
-
         for (int i = procs.size() - 1; i >= 0; i--) {
             ProcessRecord r = procs.get(i);
-            final int pid = r.getPid();
-            final IApplicationThread thread = r.getThread();
+            final int pid;
+            final IApplicationThread thread;
+            final boolean isFrozen;
+            synchronized (mProcLock) {
+                pid = r.getPid();
+                thread = r.getThread();
+                isFrozen = r.isFrozen();
+            }
             if (thread != null) {
                 pw.println("\n\n** Cache info for pid " + pid + " [" + r.processName + "] **");
+                if (isFrozen) {
+                    pw.println("  Skipped: process is frozen");
+                    pw.flush();
+                    continue;
+                }
                 pw.flush();
                 try {
                     if (pid == Process.myPid()) {
@@ -12715,12 +13311,23 @@ public class ActivityManagerService extends IActivityManager.Stub
 
         pw.println("Applications Database Info:");
 
-        for (int i = procs.size() - 1 ; i >= 0 ; i--) {
+        for (int i = procs.size() - 1; i >= 0; i--) {
             ProcessRecord r = procs.get(i);
-            final int pid = r.getPid();
-            final IApplicationThread thread = r.getThread();
+            final int pid;
+            final IApplicationThread thread;
+            final boolean isFrozen;
+            synchronized (mProcLock) {
+                pid = r.getPid();
+                thread = r.getThread();
+                isFrozen = r.isFrozen();
+            }
             if (thread != null) {
                 pw.println("\n** Database info for pid " + pid + " [" + r.processName + "] **");
+                if (isFrozen) {
+                    pw.println("  Skipped: process is frozen");
+                    pw.flush();
+                    continue;
+                }
                 pw.flush();
                 try {
                     TransferPipe tp = new TransferPipe();
@@ -13224,11 +13831,13 @@ public class ActivityManagerService extends IActivityManager.Stub
             final int pid;
             final @OomAdjust int oomAdj;
             final boolean hasActivities;
+            final boolean isFrozen;
             synchronized (mProcLock) {
                 thread = r.getThread();
                 pid = r.getPid();
                 oomAdj = r.getSetAdjWithServices();
                 hasActivities = r.hasActivities();
+                isFrozen = r.isFrozen();
             }
             if (thread != null) {
                 if (mi == null) {
@@ -13267,9 +13876,18 @@ public class ActivityManagerService extends IActivityManager.Stub
                     pw.println("\n** MEMINFO in pid " + pid + " [" + r.processName + "] **");
                 }
                 if (opts.dumpDetails) {
-                    if (opts.localOnly) {
-                        ActivityThread.dumpMemInfoTable(pw, mi, opts.isCheckinRequest, opts.dumpFullDetails,
-                                opts.dumpDalvik, opts.dumpSummaryOnly, pid, r.processName, 0, 0, 0, 0, 0, 0);
+                    if (isFrozen || opts.localOnly) {
+                        if (isFrozen && !opts.isCheckinRequest) {
+                            pw.println("  Note: Process is frozen; "
+                                    + "showing cached local memory measurements only.");
+                        }
+                        final boolean dumpDalvik = !isFrozen && opts.dumpDalvik;
+                        final boolean dumpSummaryOnly = isFrozen || opts.dumpSummaryOnly;
+                        ActivityThread.dumpMemInfoTable(pw, mi, opts.isCheckinRequest,
+                                opts.dumpFullDetails, dumpDalvik, dumpSummaryOnly,
+                                pid, r.processName,
+                                /* nativeMax= */ 0, /* nativeAllocated= */ 0, /* nativeFree= */ 0,
+                                /* dalvikMax= */ 0, /* dalvikAllocated= */ 0, /* dalvikFree= */ 0);
                         if (opts.isCheckinRequest) {
                             pw.println();
                         }
@@ -13604,13 +14222,23 @@ public class ActivityManagerService extends IActivityManager.Stub
                 }
             }
             if (!brief) {
+                if (memUsageStats.totalMappedBitmapCount > 0) {
+                    if (!opts.isCompact) {
+                        pw.println("Global Shared Bitmaps:");
+                        pw.print("  Mapped: ");
+                        pw.print(memUsageStats.totalMappedBitmapCount);
+                        pw.print(" bitmaps, ");
+                        pw.println(stringifyKBSize(memUsageStats.totalMappedBitmapSize));
+                        if (!SystemProperties.getBoolean(
+                                "debug.hwui.bitmap_ashmem_long_name", false)) {
+                            pw.println(
+                                    "  (Enable debug.hwui.bitmap_ashmem_long_name to count unique "
+                                            + "bitmap allocations)");
+                        }
+                        pw.println();
+                    }
+                }
                 if (!opts.isCompact) {
-                    pw.println("Global Mapped Bitmaps:");
-                    pw.print("  Mapped: "); pw.print(memUsageStats.totalMappedBitmapCount);
-                    pw.print(" bitmaps, ");
-                    pw.println(stringifyKBSize(memUsageStats.totalMappedBitmapSize));
-                    pw.println();
-
                     pw.print("Total RAM: "); pw.print(stringifyKBSize(memInfo.getTotalSizeKb()));
                     pw.print(" (status ");
                     mAppProfiler.dumpLastMemoryLevelLocked(pw);
@@ -13631,7 +14259,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                     pw.println(memUsageStats.totalPss - memUsageStats.cachedPss);
                 }
             }
-            final long dmabufMapped = Debug.getDmabufMappedSizeKb();
+            final long dmabufMapped = memUsageStats.getDmabufMappedSizeKb();
             final long totalExportedDmabuf = Debug.getDmabufTotalExportedKb();
             if (totalExportedDmabuf >= 0) {
                 final long dmabufUnmapped = totalExportedDmabuf - dmabufMapped;
@@ -13882,11 +14510,13 @@ public class ActivityManagerService extends IActivityManager.Stub
             final int pid;
             final @OomAdjust int oomAdj;
             final boolean hasActivities;
+            final boolean isFrozen;
             synchronized (mProcLock) {
                 thread = r.getThread();
                 pid = r.getPid();
                 oomAdj = r.getSetAdjWithServices();
                 hasActivities = r.hasActivities();
+                isFrozen = r.isFrozen();
             }
             if (thread == null) {
                 continue;
@@ -13918,13 +14548,16 @@ public class ActivityManagerService extends IActivityManager.Stub
                 mi.dalvikRss = (int) tmpLong[2];
             }
             if (opts.dumpDetails) {
-                if (opts.localOnly) {
+                if (isFrozen || opts.localOnly) {
                     final long aToken = proto.start(MemInfoDumpProto.APP_PROCESSES);
                     final long mToken = proto.start(MemInfoDumpProto.AppData.PROCESS_MEMORY);
                     proto.write(MemInfoDumpProto.ProcessMemory.PID, pid);
                     proto.write(MemInfoDumpProto.ProcessMemory.PROCESS_NAME, r.processName);
-                    ActivityThread.dumpMemInfoTable(proto, mi, opts.dumpDalvik,
-                            opts.dumpSummaryOnly, 0, 0, 0, 0, 0, 0);
+                    final boolean dumpDalvik = !isFrozen && opts.dumpDalvik;
+                    final boolean dumpSummaryOnly = isFrozen || opts.dumpSummaryOnly;
+                    ActivityThread.dumpMemInfoTable(proto, mi, dumpDalvik, dumpSummaryOnly,
+                            /* nativeMax= */ 0, /* nativeAllocated= */ 0, /* nativeFree= */ 0,
+                            /* dalvikMax= */ 0, /* dalvikAllocated= */ 0, /* dalvikFree= */ 0);
                     proto.end(mToken);
                     proto.end(aToken);
                 } else {
@@ -14255,7 +14888,7 @@ public class ActivityManagerService extends IActivityManager.Stub
         sb.append("  ");
         sb.append(ProcessList.makeOomAdjString(oomAdj, false));
         sb.append(' ');
-        sb.append(ProcessList.makeProcStateString(procState));
+        sb.append(ActivityManager.procStateToString(procState));
         sb.append(' ');
         ProcessList.appendRamKb(sb, pss);
         sb.append(' ');
@@ -14361,6 +14994,14 @@ public class ActivityManagerService extends IActivityManager.Stub
             app.mPredecessor = null;
         }
 
+        // Clear any pending timeout messages. If the process is being restarted, we will
+        // start new timeouts when the new process is attaching. If the process is dying,
+        // we don't need them anymore.
+        mHandler.removeMessages(CONTENT_PROVIDER_PUBLISH_TIMEOUT_MSG, app);
+        mHandler.removeMessages(PROC_START_TIMEOUT_MSG, app);
+        mHandler.removeMessages(BIND_APPLICATION_TIMEOUT_SOFT_MSG, app);
+        mHandler.removeMessages(BIND_APPLICATION_TIMEOUT_HARD_MSG, app);
+
         // If the caller is restarting this app, then leave it in its
         // current lists and let the caller take care of it.
         if (restarting) {
@@ -14397,10 +15038,6 @@ public class ActivityManagerService extends IActivityManager.Stub
                 ProcessList.remove(pid);
             }
 
-            // Remove provider publish timeout because we will start a new timeout when the
-            // restarted process is attaching (if the process contains launching providers).
-            mHandler.removeMessages(CONTENT_PROVIDER_PUBLISH_TIMEOUT_MSG, app);
-
             mProcessList.addProcessNameLocked(app);
             app.setPendingStart(false);
             mProcessList.startProcessLocked(app, new HostingRecord(
@@ -14410,9 +15047,6 @@ public class ActivityManagerService extends IActivityManager.Stub
         } else if (pid > 0 && pid != MY_PID) {
             // Goodbye!
             removePidLocked(pid, app);
-            mHandler.removeMessages(PROC_START_TIMEOUT_MSG, app);
-            mHandler.removeMessages(BIND_APPLICATION_TIMEOUT_SOFT_MSG, app);
-            mHandler.removeMessages(BIND_APPLICATION_TIMEOUT_HARD_MSG, app);
             mBatteryStatsService.noteProcessFinish(app.processName, app.info.uid);
             if (app.isolated) {
                 mBatteryStatsService.removeIsolatedUid(app.uid, app.info.uid);
@@ -14516,10 +15150,11 @@ public class ActivityManagerService extends IActivityManager.Stub
             boolean isSdkSandboxService, int sdkSandboxClientAppUid,
             String sdkSandboxClientAppPackage, String instanceName)
             throws TransactionTooLargeException {
+        final int callingUid = mInjector.getCallingUid();
+        final int callingPid = Binder.getCallingPid();
         enforceNotIsolatedCaller("startService");
         enforceAllowedToStartOrBindServiceIfSdkSandbox(service);
-        enforceCallingPackage(callingPackage, Binder.getCallingUid(),
-                com.android.server.am.Flags.serviceCheckCallingPkg());
+        enforceCallingPackage(callingPackage, callingUid);
         addCreatorToken(service, callingPackage);
         if (service != null) {
             // Refuse possible leaked file descriptors
@@ -14544,8 +15179,6 @@ public class ActivityManagerService extends IActivityManager.Stub
                             + resolvedType
                             + " fg="
                             + requireForeground);
-        final int callingPid = Binder.getCallingPid();
-        final int callingUid = Binder.getCallingUid();
         final long origId = Binder.clearCallingIdentity();
         ComponentName res;
         try {
@@ -14589,6 +15222,8 @@ public class ActivityManagerService extends IActivityManager.Stub
             int userId, boolean isSdkSandboxService,
             int sdkSandboxClientAppUid, String sdkSandboxClientAppPackage, String instanceName) {
         enforceNotIsolatedCaller("stopService");
+        final int callingUid = Binder.getCallingUid();
+        final int callingPid = Binder.getCallingPid();
         // Refuse possible leaked file descriptors
         if (service != null && service.hasFileDescriptors() == true) {
             throw new IllegalArgumentException("File descriptors passed in Intent");
@@ -14601,7 +15236,7 @@ public class ActivityManagerService extends IActivityManager.Stub
             synchronized (mGlobalLock) {
                 return mServices.stopServiceLocked(caller, service, resolvedType, userId,
                         isSdkSandboxService, sdkSandboxClientAppUid, sdkSandboxClientAppPackage,
-                        instanceName);
+                        instanceName, callingUid, callingPid);
             }
         } finally {
             Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
@@ -14611,8 +15246,7 @@ public class ActivityManagerService extends IActivityManager.Stub
     @Override
     public IBinder peekService(Intent service, String resolvedType, String callingPackage) {
         enforceNotIsolatedCaller("peekService");
-        enforceCallingPackage(callingPackage, Binder.getCallingUid(),
-                com.android.server.am.Flags.serviceCheckCallingPkg());
+        enforceCallingPackage(callingPackage, mInjector.getCallingUid());
         // Refuse possible leaked file descriptors
         if (service != null && service.hasFileDescriptors() == true) {
             throw new IllegalArgumentException("File descriptors passed in Intent");
@@ -14626,14 +15260,17 @@ public class ActivityManagerService extends IActivityManager.Stub
     @Override
     public boolean stopServiceToken(ComponentName className, IBinder token,
             int startId) {
+        final int callingUid = Binder.getCallingUid();
+        final int callingPid = Binder.getCallingPid();
         try {
             if (Trace.isTagEnabled(Trace.TRACE_TAG_ACTIVITY_MANAGER)) {
                 Trace.traceBegin(Trace.TRACE_TAG_ACTIVITY_MANAGER, "stopServiceToken: "
                         + (className != null ? className.toShortString()
-                        : ("from " + Binder.getCallingPid())));
+                        : ("from " + callingPid)));
             }
             synchronized (mGlobalLock) {
-                return mServices.stopServiceTokenLocked(className, token, startId);
+                return mServices.stopServiceTokenLocked(className, token, startId, callingUid,
+                        callingPid);
             }
         } finally {
             Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
@@ -14643,9 +15280,11 @@ public class ActivityManagerService extends IActivityManager.Stub
     @Override
     public void setServiceForeground(ComponentName className, IBinder token,
             int id, Notification notification, int flags, int foregroundServiceType) {
+        final int callingUid = Binder.getCallingUid();
+        final int callingPid = Binder.getCallingPid();
         synchronized(this) {
             mServices.setServiceForegroundLocked(className, token, id, notification, flags,
-                    foregroundServiceType);
+                    foregroundServiceType, callingUid, callingPid);
         }
     }
 
@@ -14670,6 +15309,7 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
     }
 
+    @Deprecated
     @Override
     public @CanBeALL @UserIdInt int handleIncomingUser(int callingPid, int callingUid,
             @CanBeALL @CanBeCURRENT @CanBeCURRENT_OR_SELF @UserIdInt int userId, boolean allowAll,
@@ -14686,11 +15326,19 @@ public class ActivityManagerService extends IActivityManager.Stub
             if ((flags & ServiceInfo.FLAG_SINGLE_USER) != 0) {
                 if (ActivityManager.checkUidPermission(
                         INTERACT_ACROSS_USERS,
-                        aInfo.uid) != PackageManager.PERMISSION_GRANTED) {
+                        aInfo.uid) != PackageManager.PERMISSION_GRANTED
+                        && !isValidSingletonComponentInSingletonProcess(
+                                componentProcessName, aInfo.uid)) {
                     ComponentName comp = new ComponentName(aInfo.packageName, className);
                     String msg = "Permission Denial: Component " + comp.flattenToShortString()
                             + " requests FLAG_SINGLE_USER, but app does not hold "
-                            + INTERACT_ACROSS_USERS;
+                            + INTERACT_ACROSS_USERS
+                            + (android.multiuser.Flags.singletonProcessPermissionFeature()
+                                    ? " and does not meet "
+                                            + android.Manifest.permission
+                                                    .INTERACT_ACROSS_USERS_SINGLETON
+                                            + " constraints"
+                                    : "");
                     Slog.w(TAG, msg);
                     throw new SecurityException(msg);
                 }
@@ -14700,9 +15348,12 @@ public class ActivityManagerService extends IActivityManager.Stub
         } else if ("system".equals(componentProcessName)) {
             result = true;
         } else if ((flags & ServiceInfo.FLAG_SINGLE_USER) != 0) {
-            // Phone app and persistent apps are allowed to export singleuser providers.
+            // Phone app, persistent apps, and components running in designated singleton processes
+            // are allowed to export singleuser providers.
             result = UserHandle.isSameApp(aInfo.uid, PHONE_UID)
-                    || (aInfo.flags & ApplicationInfo.FLAG_PERSISTENT) != 0;
+                    || (aInfo.flags & ApplicationInfo.FLAG_PERSISTENT) != 0
+                    || isValidSingletonComponentInSingletonProcess(
+                            componentProcessName, aInfo.uid);
         }
         if (DEBUG_MU) Slog.v(TAG_MU,
                 "isSingleton(" + componentProcessName + ", " + aInfo + ", " + className + ", 0x"
@@ -14720,14 +15371,101 @@ public class ActivityManagerService extends IActivityManager.Stub
      * component, or the component is in a special app. It allows special apps
      * to export singleton components but prevents exporting singleton
      * components for regular apps.
+     *
+     * <p>Under {@code singletonProcessPermissionFeature} flag control, this also allows
+     * regular privileged apps that hold the {@code INTERACT_ACROSS_USERS_SINGLETON} permission
+     * to export singleton components, provided the target component is explicitly mapped
+     * to run inside the designated {@code singleUser} process.
      */
-    boolean isValidSingletonCall(int callingUid, int componentUid) {
+    boolean isValidSingletonCall(String componentProcessName, int callingUid, int componentUid) {
         int componentAppId = UserHandle.getAppId(componentUid);
         return UserHandle.isSameAppIdWithPcc(callingUid, componentUid)
                 || componentAppId == SYSTEM_UID
                 || componentAppId == PHONE_UID
                 || ActivityManager.checkUidPermission(INTERACT_ACROSS_USERS_FULL, componentUid)
-                        == PackageManager.PERMISSION_GRANTED;
+                        == PackageManager.PERMISSION_GRANTED
+                || isValidSingletonComponentInSingletonProcess(
+                        componentProcessName, componentUid);
+    }
+
+    /**
+     * Audits the target package manifest declarations to verify if the specified process name
+     * is explicitly marked as a singleton process via
+     * {@code <process android:singleUser="true" />}.
+     *
+     * <p>This provides process-level capability sandboxing, ensuring that even if a package UID
+     * is statically granted the {@code INTERACT_ACROSS_USERS_SINGLETON} permission, only components
+     * explicitly mapped to run inside the designated singleton process container are authorized
+     * to bypass standard multi-user boundary checks.
+     */
+    boolean isValidSingletonComponentInSingletonProcess(
+            String componentProcessName, int componentUid) {
+        if (!android.multiuser.Flags.singletonProcessPermissionFeature()) {
+            return false;
+        }
+
+        if (componentProcessName == null) {
+            Slog.w(TAG, "isValidSingletonComponentInSingletonProcess: "
+                    + "componentProcessName is null!");
+            return false;
+        }
+
+        // Check 1: Package holds the INTERACT_ACROSS_USERS_SINGLETON permission
+        final int permCheck = ActivityManager.checkUidPermission(
+                android.Manifest.permission.INTERACT_ACROSS_USERS_SINGLETON, componentUid);
+        if (permCheck != PackageManager.PERMISSION_GRANTED) {
+            if (DEBUG_MU) {
+                Slog.v(TAG_MU, "isValidSingletonComponentInSingletonProcess: Uid "
+                        + componentUid + " does not hold "
+                        + android.Manifest.permission.INTERACT_ACROSS_USERS_SINGLETON);
+            }
+            return false;
+        }
+
+        // Check 2 & 3: Retrieve ProcessInfo and check singleUser and deniedPermissions
+        PackageManagerInternal pm = getPackageManagerInternal();
+        if (pm == null) {
+            Slog.w(TAG, "isValidSingletonComponentInSingletonProcess: "
+                    + "PackageManagerInternal is null!");
+            return false;
+        }
+        ArrayMap<String, ProcessInfo> processes = pm.getProcessesForUid(componentUid);
+        if (processes == null) {
+            Slog.w(TAG, "isValidSingletonComponentInSingletonProcess: "
+                    + "No processes found for Uid " + componentUid);
+            return false;
+        }
+        ProcessInfo procInfo = processes.get(componentProcessName);
+        if (procInfo == null) {
+            Slog.w(TAG, "isValidSingletonComponentInSingletonProcess: Process '"
+                    + componentProcessName + "' not found in manifest for Uid " + componentUid);
+            return false;
+        }
+
+        // Check 2: Is singleUser process true?
+        if (!procInfo.singleUser) {
+            Slog.w(TAG, "isValidSingletonComponentInSingletonProcess: Process '"
+                    + componentProcessName + "' is not marked as singleUser in manifest for Uid "
+                    + componentUid);
+            return false;
+        }
+
+        // Check 3: Does the process explicitly deny INTERACT_ACROSS_USERS_SINGLETON
+        if (procInfo.deniedPermissions != null
+                && procInfo.deniedPermissions.contains(
+                        android.Manifest.permission.INTERACT_ACROSS_USERS_SINGLETON)) {
+            Slog.w(TAG, "isValidSingletonComponentInSingletonProcess: Process '"
+                    + componentProcessName
+                    + "' explicitly denies "
+                    + android.Manifest.permission.INTERACT_ACROSS_USERS_SINGLETON + "!");
+            return false;
+        }
+
+        if (DEBUG_MU) {
+            Slog.v(TAG_MU, "isValidSingletonComponentInSingletonProcess: Process '"
+                    + componentProcessName + "' for Uid " + componentUid + " is authorized");
+        }
+        return true;
     }
 
     public int bindService(IApplicationThread caller, IBinder token, Intent service,
@@ -14758,8 +15496,9 @@ public class ActivityManagerService extends IActivityManager.Stub
             throws TransactionTooLargeException {
         enforceNotIsolatedCaller("bindService");
         enforceAllowedToStartOrBindServiceIfSdkSandbox(service);
-        enforceCallingPackage(callingPackage, Binder.getCallingUid(),
-                com.android.server.am.Flags.serviceCheckCallingPkg());
+        final int callingUid = mInjector.getCallingUid();
+        final int callingPid = Binder.getCallingPid();
+        enforceCallingPackage(callingPackage, callingUid);
 
         if (service != null) {
             // Refuse possible leaked file descriptors
@@ -14787,7 +15526,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                 return mServices.bindServiceLocked(caller, token, service, resolvedType, connection,
                         flags, instanceName, isSdkSandboxService, sdkSandboxClientAppUid,
                         sdkSandboxClientAppPackage, sdkSandboxClientApplicationThread,
-                        callingPackage, userId);
+                        callingPackage, userId, callingUid, callingPid);
             }
         } finally {
             Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
@@ -14810,12 +15549,14 @@ public class ActivityManagerService extends IActivityManager.Stub
                     "aconfig flag android.content.flags.enable_batch_update_bindings not enabled");
         }
 
+        final int callingUid = Binder.getCallingUid();
+        final int callingPid = Binder.getCallingPid();
         if (Trace.isTagEnabled(Trace.TRACE_TAG_ACTIVITY_MANAGER)) {
             Trace.traceBegin(Trace.TRACE_TAG_ACTIVITY_MANAGER, "updateServiceBindings");
         }
         try {
             synchronized (mGlobalLock) {
-                mServices.updateServiceBindingsLocked(updates);
+                mServices.updateServiceBindingsLocked(updates, callingUid, callingPid);
             }
         } finally {
             Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
@@ -14823,12 +15564,14 @@ public class ActivityManagerService extends IActivityManager.Stub
     }
 
     public boolean unbindService(IServiceConnection connection) {
+        final int callingUid = Binder.getCallingUid();
+        final int callingPid = Binder.getCallingPid();
         try {
             if (Trace.isTagEnabled(Trace.TRACE_TAG_ACTIVITY_MANAGER)) {
                 Trace.traceBegin(Trace.TRACE_TAG_ACTIVITY_MANAGER, "unbindService");
             }
             synchronized (mGlobalLock) {
-                return mServices.unbindServiceLocked(connection);
+                return mServices.unbindServiceLocked(connection, callingUid, callingPid);
             }
         } finally {
             Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
@@ -14844,9 +15587,11 @@ public class ActivityManagerService extends IActivityManager.Stub
             throw new IllegalArgumentException("Invalid intent bind record");
         }
 
+        final int callingUid = Binder.getCallingUid();
+        final int callingPid = Binder.getCallingPid();
         synchronized(this) {
             mServices.publishServiceLocked((ServiceRecord) token, (IntentBindRecord) bindToken,
-                    service);
+                    service, callingUid, callingPid);
         }
     }
 
@@ -14979,10 +15724,9 @@ public class ActivityManagerService extends IActivityManager.Stub
             ProcessRecord proc = getProcessRecordLocked(app.processName, getBackupAgentUid(app));
             boolean isProcessStarted = proc != null;
             if (!isProcessStarted) {
-                HostingRecord hostingRecord = enablePccFrameworkSupport()
-                        ? new HostingRecord(HostingRecord.HOSTING_TYPE_BACKUP, hostingName,
-                        /*isTopApp*/ false, app.shouldBackupAgentRunInPccProcess())
-                        : new HostingRecord(HostingRecord.HOSTING_TYPE_BACKUP, hostingName);
+                HostingRecord hostingRecord = new HostingRecord(
+                        HostingRecord.HOSTING_TYPE_BACKUP, hostingName,
+                        /*isTopApp*/ false, app.shouldBackupAgentRunInPccProcess());
                 proc = startProcessLocked(app.processName, app, false, 0, hostingRecord,
                         ZYGOTE_POLICY_FLAG_SYSTEM_PROCESS, false, false);
             }
@@ -14992,7 +15736,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                 return false;
             }
 
-            if (enablePccFrameworkSupport() && app.shouldBackupAgentRunInPccProcess()) {
+            if (app.shouldBackupAgentRunInPccProcess()) {
                 PrivateComputeStatsLogUtil.logPccBackupAgentStarted();
             }
 
@@ -15019,13 +15763,6 @@ public class ActivityManagerService extends IActivityManager.Stub
             mProcessStateController.setBackupTarget(proc, targetUserId);
 
             proc.mProfile.addHostingComponentType(HOSTING_COMPONENT_TYPE_BACKUP);
-
-            if (Flags.autoTriggerOomadjUpdates()) {
-                // Do nothing, ProcessStateController will handle the update in setBackupTarget.
-            } else {
-                // Try not to kill the process during backup
-                updateOomAdjLocked(proc, OOM_ADJ_REASON_BACKUP);
-            }
 
             // If the process is already attached, schedule the creation of the backup agent now.
             // If it is not yet live, this will be done when it attaches to the framework.
@@ -15082,15 +15819,15 @@ public class ActivityManagerService extends IActivityManager.Stub
     }
 
     private static int getBackupAgentUid(ApplicationInfo appInfo) {
-        return enablePccFrameworkSupport() ? appInfo.getBackupAgentUid() : appInfo.uid;
+        return appInfo.getBackupAgentUid();
     }
 
     // A backup agent has just come up
     @Override
     public void backupAgentCreated(
             String agentPackageName, IBinder agent, @CanBeCURRENT @UserIdInt int userId) {
-        final int callingUid = Binder.getCallingUid();
-        enforceCallingPackage(agentPackageName, callingUid, /* throwException= */ true);
+        final int callingUid = mInjector.getCallingUid();
+        enforceCallingPackage(agentPackageName, callingUid);
 
         // Resolve the target user id and enforce permissions.
         userId = mUserController.handleIncomingUser(Binder.getCallingPid(), callingUid,
@@ -15156,14 +15893,6 @@ public class ActivityManagerService extends IActivityManager.Stub
                 // Not backing this app up any more; reset its OOM adjustment
                 final ProcessRecord proc = backupTarget.app;
 
-                if (Flags.autoTriggerOomadjUpdates()) {
-                    // Do nothing.
-                    // ProcessStateController will handle the update in stopBackupTarget.
-                } else {
-                    // TODO(b/369300367): Triggering the update before the state is actually set
-                    //  seems wrong.
-                    updateOomAdjLocked(proc, OOM_ADJ_REASON_BACKUP);
-                }
                 proc.setInFullBackup(false);
                 proc.mProfile.clearHostingComponentType(HOSTING_COMPONENT_TYPE_BACKUP);
 
@@ -15744,11 +16473,20 @@ public class ActivityManagerService extends IActivityManager.Stub
 
                     // Can't call out of the system process with a lock held, so post a message.
                     if (instr.mUiAutomationConnection != null) {
+                        // Note: In split APK instrumentation tests, app.info.packageName
+                        // (the test runner package) and instr.mTargetInfo.packageName
+                        // (the target package under test) can be different.
+                        // 1. mAppOpsService.setMode must use app.info.packageName because
+                        //    startInstrumentation() grants OP_NO_ISOLATED_STORAGE to
+                        //    ii.packageName (the test runner package).
+                        // 2. onInstrumentationFinished must use instr.mTargetInfo.packageName
+                        //    because startDelegateShellPermissionIdentity() registers the shell
+                        //    permission delegate under instr.mTargetInfo.packageName.
                         // Go back to the default mode of denying OP_NO_ISOLATED_STORAGE app op.
                         mAppOpsService.setMode(AppOpsManager.OP_NO_ISOLATED_STORAGE, app.uid,
                                 app.info.packageName, AppOpsManager.MODE_ERRORED);
                         getAccessCheckDelegateHelper()
-                                .onInstrumentationFinished(app.uid, app.info.packageName);
+                                .onInstrumentationFinished(app.uid, instr.mTargetInfo.packageName);
                         mHandler.obtainMessage(SHUTDOWN_UI_AUTOMATION_CONNECTION_MSG,
                                 instr.mUiAutomationConnection).sendToTarget();
                     }
@@ -15837,7 +16575,7 @@ public class ActivityManagerService extends IActivityManager.Stub
 
         int userId = UserHandle.getCallingUserId();
 
-        if (UserManager.isVisibleBackgroundUsersEnabled()) {
+        if (UserManager.isVisibleBackgroundFullUsersEnabled()) {
             final long origId = Binder.clearCallingIdentity();
             try {
                 if (userId != getCurrentUserId()) {
@@ -16391,8 +17129,8 @@ public class ActivityManagerService extends IActivityManager.Stub
      * Remove the given process into a todo list.
      */
     @GuardedBy("this")
-    void removeOomAdjTargetLocked(ProcessRecord app, boolean procDied) {
-        mProcessStateController.removeUpdateTarget(app, procDied);
+    void removeOomAdjTargetLocked(ProcessRecord app) {
+        mProcessStateController.removeUpdateTarget(app);
     }
 
     /**
@@ -16404,16 +17142,10 @@ public class ActivityManagerService extends IActivityManager.Stub
         mProcessStateController.runPendingUpdate(oomAdjReason);
     }
 
-    static final class ProcStatsRunnable implements Runnable {
-        private final ActivityManagerService mService;
-        private final ProcessStatsService mProcessStats;
-
-        ProcStatsRunnable(ActivityManagerService service, ProcessStatsService mProcessStats) {
-            this.mService = service;
-            this.mProcessStats = mProcessStats;
-        }
-
-        @Override public void run() {
+    /** Helper Runnable implementation to write process stats asynchronously. */
+    private final class ProcStatsRunnable implements Runnable {
+        @Override
+        public void run() {
             mProcessStats.writeStateAsync();
         }
     }
@@ -16716,8 +17448,13 @@ public class ActivityManagerService extends IActivityManager.Stub
             mUiHandler.obtainMessage(PUSH_TEMP_ALLOWLIST_UI_MSG).sendToTarget();
 
             if (type == TEMPORARY_ALLOW_LIST_TYPE_FOREGROUND_SERVICE_ALLOWED) {
-                mFgsStartTempAllowList.add(targetUid, duration,
-                        new FgsTempAllowListItem(duration, reasonCode, reason, callingUid));
+                final FgsTempAllowListItem item =
+                        new FgsTempAllowListItem(duration, reasonCode, reason, callingUid);
+                if (isBootCompletedReason(reasonCode)) {
+                    mFgsBootCompletedStartTempAllowList.add(targetUid, duration, item);
+                } else {
+                    mFgsStartTempAllowList.add(targetUid, duration, item);
+                }
             }
         }
     }
@@ -17052,16 +17789,23 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
 
         try {
-            mCachedAppOptimizer.enableFreezer(false);
-
             for (int i = procs.size() - 1; i >= 0; i--) {
                 ProcessRecord r = procs.get(i);
-                final int pid = r.getPid();
-                final IApplicationThread thread = r.getThread();
+                final int pid;
+                final IApplicationThread thread;
+                final boolean isFrozen;
+                synchronized (mProcLock) {
+                    pid = r.getPid();
+                    thread = r.getThread();
+                    isFrozen = r.isFrozen();
+                }
                 if (thread == null) {
                     continue;
                 }
-
+                if (isFrozen) {
+                    Slog.d(TAG, "Process is frozen: " + r.processName);
+                    continue;
+                }
                 // check process debuggability
                 if (!Build.IS_DEBUGGABLE && !r.isDebuggable()) {
                     Slog.w(TAG, "Process not debuggable: " + r.info.packageName);
@@ -17076,7 +17820,13 @@ public class ActivityManagerService extends IActivityManager.Stub
                         proto.end(token);
                         continue;
                     }
-                    ByteTransferPipe tp = new ByteTransferPipe();
+                    // 64KB buffer size matches the default Linux pipe capacity.
+                    final int bufferSize = 64 * 1024;
+                    // 30 seconds provides a generous safety margin for heavy diagnostic bitmap
+                    // dumps (which, according to real data can take ~20s during stress tests)
+                    // while preventing permanent binder threads hang.
+                    final int timeoutMillis = 30_000;
+                    ByteTransferPipe tp = new ByteTransferPipe(null, bufferSize, timeoutMillis);
                     try {
                         thread.dumpBitmapsProto(tp.getWriteFd(), dumpFormat);
                         proto.write(BitmapDumpProto.APP_BITMAPS, tp.get());
@@ -17090,7 +17840,6 @@ public class ActivityManagerService extends IActivityManager.Stub
                 }
             }
         } finally {
-            mCachedAppOptimizer.enableFreezer(true);
             proto.flush();
         }
     }
@@ -17499,6 +18248,19 @@ public class ActivityManagerService extends IActivityManager.Stub
         mBroadcastQueue.onProcessFreezableChangedLocked(app);
     }
 
+    TimeoutRecordTracker getTimeoutRecordTracker() {
+        return mTimeoutRecordTracker;
+    }
+
+    private static int getHostingZygoteVariant(HostingRecord hostingRecord) {
+        if (hostingRecord == null) {
+            return PROCESS_START_TIME__HOSTING_ZYGOTE_VARIANT__HOSTING_ZYGOTE_VARIANT_UNKNOWN;
+        }
+        return hostingRecord.isNativeService()
+                ? PROCESS_START_TIME__HOSTING_ZYGOTE_VARIANT__HOSTING_ZYGOTE_VARIANT_NATIVE
+                : PROCESS_START_TIME__HOSTING_ZYGOTE_VARIANT__HOSTING_ZYGOTE_VARIANT_LEGACY;
+    }
+
     @VisibleForTesting
     public final class LocalService extends ActivityManagerInternal
             implements ActivityManagerLocal {
@@ -17739,6 +18501,9 @@ public class ActivityManagerService extends IActivityManager.Stub
         public void onUserRemoved(int userId) {
             // Clean up UserController state
             mUserController.onUserRemoved(userId);
+            if (mAppLockLocalService != null) {
+                mAppLockLocalService.onUserRemoved(userId);
+            }
         }
 
         @Override
@@ -17849,12 +18614,17 @@ public class ActivityManagerService extends IActivityManager.Stub
                         if (type == TEMPORARY_ALLOW_LIST_TYPE_FOREGROUND_SERVICE_ALLOWED) {
                             // Note, the device idle temp-allowlist are by app-ids, but here
                             // mFgsStartTempAllowList contains UIDs.
-                            mFgsStartTempAllowList.add(changingUid, durationMs,
+                            final FgsTempAllowList<FgsTempAllowListItem> targetList =
+                                    isBootCompletedReason(reasonCode)
+                                            ? mFgsBootCompletedStartTempAllowList
+                                            : mFgsStartTempAllowList;
+                            targetList.add(changingUid, durationMs,
                                     new FgsTempAllowListItem(durationMs, reasonCode, reason,
                                     callingUid));
                         }
                     } else {
                         mFgsStartTempAllowList.removeUid(changingUid);
+                        mFgsBootCompletedStartTempAllowList.removeUid(changingUid);
                     }
                     setUidTempAllowlistStateLSP(changingUid, adding);
                 }
@@ -18011,19 +18781,40 @@ public class ActivityManagerService extends IActivityManager.Stub
         @Override
         public List<ProcessMemoryState> getMemoryStateForProcesses() {
             List<ProcessMemoryState> processMemoryStates = new ArrayList<>();
+            final ProcessStateInfo snapshot = new ProcessStateInfo();
             synchronized (mPidsSelfLocked) {
                 for (int i = 0, size = mPidsSelfLocked.size(); i < size; i++) {
                     final ProcessRecord r = mPidsSelfLocked.valueAt(i);
+                    final long nowUptime = SystemClock.uptimeMillis();
+                    final boolean hasInfo = mProcessStateInfoMap.get(r.getPid(), snapshot);
+                    final int oomAdj = hasInfo ? snapshot.getOomAdj() : INVALID_ADJ;
+                    final int procState = hasInfo
+                            ? snapshot.getProcState() : PROCESS_STATE_NONEXISTENT;
+                    final boolean hasForegroundServices = hasInfo
+                            && snapshot.hasForegroundServices();
+                    final long lastProcStateChangeTime = hasInfo
+                            ? snapshot.getLastProcStateChangeTime() : 0;
+                    final long currentTimeInStateMs = lastProcStateChangeTime > 0
+                            ? nowUptime - lastProcStateChangeTime : 0;
+                    final long totalProcessDurationMs = nowUptime - r.getStartUptime();
+                    if (!hasInfo) {
+                        Slog.w(TAG, "ProcessStateInfo missing for active pid " + r.getPid());
+                    }
+                    final HostingRecord hostingRecord = r.getHostingRecord();
+                    final int hostingZygoteVariant = getHostingZygoteVariant(hostingRecord);
                     processMemoryStates.add(new ProcessMemoryState(
-                            r.uid, r.getPid(), r.processName, r.getCurAdj(),
-                            r.mServices.hasForegroundServices(),
+                            r.uid, r.getPid(), r.processName, oomAdj,
+                            procState, hasForegroundServices,
                             r.mProfile.getCurrentHostingComponentTypes(),
-                            r.mProfile.getHistoricalHostingComponentTypes()));
+                            r.mProfile.getHistoricalHostingComponentTypes(),
+                            currentTimeInStateMs, totalProcessDurationMs,
+                            hostingZygoteVariant));
                 }
             }
             return processMemoryStates;
         }
 
+        @Deprecated
         @Override
         public @CanBeALL @UserIdInt int handleIncomingUser(int callingPid, int callingUid,
                 @CanBeALL @CanBeCURRENT @CanBeCURRENT_OR_SELF @UserIdInt int userId,
@@ -18058,7 +18849,9 @@ public class ActivityManagerService extends IActivityManager.Stub
             ActivityManagerService.this.trimApplications(true, OOM_ADJ_REASON_ACTIVITY);
         }
 
-        public void killProcessesForRemovedTask(ArrayList<Object> procsToKill) {
+        @Override
+        public void killProcessesForRemovedTask(ArrayList<Object> procsToKill, int reasonCode,
+                int subReason, String description) {
             synchronized (mGlobalLock) {
                 for (int i = 0; i < procsToKill.size(); i++) {
                     final WindowProcessController wpc =
@@ -18067,21 +18860,19 @@ public class ActivityManagerService extends IActivityManager.Stub
                     if (ActivityManager.isProcStateBackground(pr.getSetProcState())
                             && !pr.mReceivers.isReceivingBroadcast()
                             && !pr.getHasStartedServices()) {
-                        pr.killLocked("remove task", ApplicationExitInfo.REASON_USER_REQUESTED,
-                                ApplicationExitInfo.SUBREASON_REMOVE_TASK, true);
+                        pr.killLocked(description, reasonCode, subReason, true);
                     } else {
                         // We delay killing processes that are not in the background or running a
                         // receiver.
-                        mProcessStateController.setWaitingToKill(pr, "remove task");
+                        mProcessStateController.setWaitingToKill(pr, description, reasonCode,
+                                subReason);
                     }
 
                     // Send the profiling trigger. This is done both in cases where we kill
                     // immediately and where we delay the kill, as the user has already requested
                     // the kill and the longer we wait the lower the chance the events of interest
                     // will still be in the buffer.
-                    if (android.os.profiling.Flags.profilingTriggerKillRecents()
-                            && pr.info != null
-                            && pr.info.packageName != null) {
+                    if (pr.info != null && pr.info.packageName != null) {
                         sendProfilingTrigger(
                                 pr.uid,
                                 pr.info.packageName,
@@ -18092,12 +18883,27 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
 
         @Override
-        public void killProcess(String processName, int uid, String reason) {
+        public void killProcess(String processName, int uid, String reason,
+                @SubReason int subReason) {
             synchronized (mGlobalLock) {
                 final ProcessRecord proc = getProcessRecordLocked(processName, uid);
                 if (proc != null) {
                     mProcessList.removeProcessLocked(proc, false /* callerWillRestart */,
-                            true /* allowRestart */,  ApplicationExitInfo.REASON_OTHER, reason);
+                            true /* allowRestart */, ApplicationExitInfo.REASON_OTHER,
+                            subReason, reason);
+                }
+            }
+        }
+
+        @Override
+        public void killProcess(int pid, int reason, int subReason, @NonNull String reasonStr) {
+            ProcessRecord proc;
+            synchronized (mPidsSelfLocked) {
+                proc = mPidsSelfLocked.get(pid);
+            }
+            if (proc != null) {
+                synchronized (mGlobalLock) {
+                    proc.killLocked(reasonStr, "kill", reason, subReason, null, true, false);
                 }
             }
         }
@@ -18374,7 +19180,8 @@ public class ActivityManagerService extends IActivityManager.Stub
                         holder.forEachConnection(
                                 cr -> mServices.removeConnectionLocked((ConnectionRecord) cr,
                                         null /* skipApp */, holder /* skipAct */,
-                                        false /* enqueueOomAdj */));
+                                        false /* enqueueOomAdj */,
+                                        Binder.getCallingUid(), Binder.getCallingPid()));
                     }
                 }
             }
@@ -18382,7 +19189,7 @@ public class ActivityManagerService extends IActivityManager.Stub
 
         public void cleanUpServices(int userId, ComponentName component, Intent baseIntent) {
             synchronized(ActivityManagerService.this) {
-                mServices.cleanUpServices(userId, component, baseIntent);
+                mServices.cleanUpServicesLocked(userId, component, baseIntent);
             }
         }
 
@@ -18639,7 +19446,8 @@ public class ActivityManagerService extends IActivityManager.Stub
                     if ((startFlags & ActivityManager.START_FLAG_DEBUG) != 0) {
                         boolean suspend =
                                 (startFlags & ActivityManager.START_FLAG_DEBUG_SUSPEND) != 0;
-                        setDebugApp(aInfo.processName, true, false, suspend);
+                        setDebugApp(aInfo.processName, true, false, suspend,
+                                aInfo.applicationInfo.uid);
                     }
 
                     if ((startFlags & ActivityManager.START_FLAG_NATIVE_DEBUGGING) != 0) {
@@ -18740,12 +19548,20 @@ public class ActivityManagerService extends IActivityManager.Stub
 
         @Override
         public void stopAppForUser(String pkg, @UserIdInt int userId) {
-            ActivityManagerService.this.stopAppForUserInternal(pkg, userId);
+            ActivityManagerService.this.stopAppForUserInternal(pkg, userId, Binder.getCallingUid(),
+                    Binder.getCallingPid());
         }
 
         @Override
         public void registerProcessObserver(IProcessObserver processObserver) {
-            ActivityManagerService.this.registerProcessObserver(processObserver);
+            ActivityManagerService.this.registerProcessObserverForEvents(processObserver,
+                    ActivityManager.PROCESS_OBSERVER_DEFAULT);
+        }
+
+        @Override
+        public void registerProcessObserver(IProcessObserver processObserver,
+                @ProcessObserverFlags int which) {
+            ActivityManagerService.this.registerProcessObserverForEvents(processObserver, which);
         }
 
         @Override
@@ -18768,13 +19584,13 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
 
         @Override
-        public void setDeviceOwnerUid(int uid) {
-            mDeviceOwnerUid = uid;
+        public void setDeviceDpcUid(int deviceDpcUid) {
+            mDeviceDpcUid = deviceDpcUid;
         }
 
         @Override
-        public boolean isDeviceOwner(int uid) {
-            int cachedUid = mDeviceOwnerUid;
+        public boolean isDeviceDpc(int uid) {
+            int cachedUid = mDeviceDpcUid;
             return uid >= 0 && cachedUid == uid;
         }
 
@@ -18871,9 +19687,6 @@ public class ActivityManagerService extends IActivityManager.Stub
 
         @Override
         public void setIsToastActive(int pid, boolean isActive) {
-            if (!Flags.simplifyToastImportance()) {
-                throw new IllegalStateException("AMI.setIsToastActive is not enabled yet!");
-            }
             synchronized (mGlobalLock) {
                 final ProcessRecord pr;
                 synchronized (mPidsSelfLocked) {
@@ -18883,10 +19696,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                         return;
                     }
                 }
-                final Object token = isActive ? TOAST_TOKEN : null;
-                if (mProcessStateController.setForcingToImportant(pr, token)) {
-                    mProcessStateController.runUpdate(pr, OOM_ADJ_REASON_UI_VISIBILITY);
-                }
+                mProcessStateController.setIsToastActive(pr, isActive);
             }
         }
 
@@ -19099,7 +19909,6 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
 
         @Override
-        @FlaggedApi(FLAG_FGS_DELEGATE_SYSTEM_API)
         public boolean startForegroundServiceDelegate(
                 @NonNull ForegroundServiceDelegationParams params,
                 @Nullable ServiceConnection connection) {
@@ -19122,7 +19931,6 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
 
         @Override
-        @FlaggedApi(FLAG_FGS_DELEGATE_SYSTEM_API)
         public void stopForegroundServiceDelegate(
                 @NonNull ForegroundServiceDelegationParams params) {
             synchronized (mGlobalLock) {
@@ -19242,12 +20050,12 @@ public class ActivityManagerService extends IActivityManager.Stub
         @Override
         public void addStartInfoTimestamp(int key, long timestampNs, int uid, int pid,
                 int userId) {
-            addStartInfoTimestampInternal(key, timestampNs, userId, uid);
+            addStartInfoTimestampInternal(key, timestampNs, userId, uid, pid);
         }
 
         @Override
         public void killApplicationSync(String pkgName, int appId, @CanBeALL @UserIdInt int userId,
-                String reason, int exitInfoReason) {
+                String reason, @Reason int exitInfoReason, @SubReason int exitInfoSubReason) {
             if (pkgName == null) {
                 return;
             }
@@ -19261,7 +20069,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                         /* callerWillRestart= */ false, /*purgeCache= */ false,
                         /* doit= */ true, /* evenPersistent= */ false,
                         /* uninstalling= */ false, /* packageStateStopped= */ false,
-                        userId, reason, exitInfoReason);
+                        userId, reason, exitInfoReason, exitInfoSubReason);
             }
         }
 
@@ -19294,10 +20102,122 @@ public class ActivityManagerService extends IActivityManager.Stub
         }
 
         @Override
+        public void addCreatorToken(Intent intent, String creatorPackage, boolean alwaysStamp) {
+            ActivityManagerService.this.addCreatorToken(intent, creatorPackage, alwaysStamp);
+        }
+
+        @Override
         public boolean hasServiceBindingOrProviderUse(int uid, int clientUid) {
             synchronized (mGlobalLock) {
                 return hasServiceBindingOrProviderUseLocked(uid, clientUid);
             }
+        }
+
+        @Override
+        public TimeoutRecordTracker getTimeoutRecordTracker() {
+            return ActivityManagerService.this.getTimeoutRecordTracker();
+        }
+
+        @Override
+        public void crashApplication(int uid, int pid, @Nullable String packageName,
+                @NonNull String message, @ApplicationExitInfo.Reason int reason) {
+            if (pid <= 0) {
+                Preconditions.checkNotNull(packageName,
+                        "packageName is required when pid is 0 or less");
+            }
+            Preconditions.checkNotNull(message, "message");
+            if (!android.app.Flags.anomalyTreatmentsPlatform()) {
+                Slog.w(TAG, "crashApplication: Flag anomaly_treatments_platform is not enabled");
+                return;
+            }
+            if (isUidOrPackageProtected(uid)) {
+                Slog.w(TAG, "crashApplication: Cannot crash system UID or protected package (uid="
+                        + uid + ")");
+                return;
+            }
+            final int subReason = (reason == ApplicationExitInfo.REASON_ANOMALY)
+                    ? ApplicationExitInfo.SUBREASON_ANOMALY_GENERIC
+                    : ApplicationExitInfo.SUBREASON_UNKNOWN;
+            synchronized (mGlobalLock) {
+                crashApplicationWithTypeWithExtrasLocked(
+                        uid, pid, packageName, UserHandle.getUserId(uid), message,
+                        /* force= */ true,
+                        RemoteServiceException.AnomalyDetectedException.TYPE_ID, null,
+                        reason, subReason);
+            }
+        }
+
+        @Override
+        public void killApplication(int uid, int pid, @NonNull String message,
+                @ApplicationExitInfo.Reason int reason) {
+            Preconditions.checkNotNull(message, "message");
+            if (!android.app.Flags.anomalyTreatmentsPlatform()) {
+                Slog.w(TAG, "killApplication: Flag anomaly_treatments_platform is not enabled");
+                return;
+            }
+            if (isUidOrPackageProtected(uid)) {
+                Slog.w(TAG, "killApplication: Cannot kill system UID or protected package (uid="
+                        + uid + ")");
+                return;
+            }
+            final int subReason = (reason == ApplicationExitInfo.REASON_ANOMALY)
+                    ? ApplicationExitInfo.SUBREASON_ANOMALY_GENERIC
+                    : ApplicationExitInfo.SUBREASON_UNKNOWN;
+            synchronized (mGlobalLock) {
+                if (pid <= 0) {
+                    final int appId = UserHandle.getAppId(uid);
+                    final int userId = UserHandle.getUserId(uid);
+                    synchronized (mProcLock) {
+                        mProcessList.killPackageProcessesLSP(null /* packageName */, appId, userId,
+                                PERSISTENT_PROC_ADJ, false /* callerWillRestart */,
+                                true /* allowRestart */, true /* doit */,
+                                true /* evenPersistent */, false /* setRemoved */,
+                                false /* uninstalling */,
+                                reason,
+                                subReason,
+                                message);
+                    }
+                } else {
+                    final ProcessRecord proc;
+                    synchronized (mPidsSelfLocked) {
+                        proc = mPidsSelfLocked.get(pid);
+                    }
+                    if (proc != null && proc.uid == uid) {
+                        proc.killLocked(message, reason, subReason, true);
+                    } else {
+                        Slog.w(TAG, "Cannot kill application (uid=" + uid + ", pid=" + pid
+                                + "): process not found or UID mismatch");
+                    }
+                }
+            }
+        }
+
+        /**
+         * Returns {@code true} if the given UID is a system core UID or if any package associated
+         * with the UID is protected (e.g., Device Owner, Supervision, or Emergency app).
+         *
+         * <p>All packages for the UID are queried to ensure that processes sharing a UID with a
+         * protected package are protected from being killed or crashed, even if a specific
+         * non-protected package name is passed by the caller.
+         */
+        private boolean isUidOrPackageProtected(int uid) {
+            if (UserHandle.isCore(uid)) {
+                return true;
+            }
+            final int userId = UserHandle.getUserId(uid);
+            final int appId = UserHandle.getAppId(uid);
+            final PackageManagerInternal pmInt = getPackageManagerInternal();
+            final List<AndroidPackage> packages = pmInt.getPackagesForAppId(appId);
+            if (packages == null) {
+                return false;
+            }
+            for (int i = 0; i < packages.size(); i++) {
+                final String pkgName = packages.get(i).getPackageName();
+                if (pmInt.isPackageStateProtected(pkgName, userId)) {
+                    return true;
+                }
+            }
+            return false;
         }
     }
 
@@ -20028,7 +20948,7 @@ public class ActivityManagerService extends IActivityManager.Stub
         // final and static stuff)
         @Nullable
         public int[] getDisplayIdsForStartingVisibleBackgroundUsers() {
-            if (!UserManager.isVisibleBackgroundUsersEnabled()) {
+            if (!UserManager.isVisibleBackgroundFullUsersEnabled()) {
                 Slogf.w(TAG, "getDisplayIdsForStartingVisibleBackgroundUsers(): not supported");
                 return null;
             }
@@ -20059,7 +20979,7 @@ public class ActivityManagerService extends IActivityManager.Stub
             }
 
             boolean allowOnDefaultDisplay = UserManager
-                    .isVisibleBackgroundUsersOnDefaultDisplayEnabled();
+                    .isVisibleBackgroundFullUsersOnDefaultDisplayEnabled();
             int displaysSize = allDisplays.length;
             if (!allowOnDefaultDisplay) {
                 displaysSize--;
@@ -20212,13 +21132,13 @@ public class ActivityManagerService extends IActivityManager.Stub
     }
 
     @Override
-    public void stopDelegateShellPermissionIdentity() {
-        getAccessCheckDelegateHelper().stopDelegateShellPermissionIdentity();
+    public void stopDelegateShellPermissionIdentity(int uid) {
+        getAccessCheckDelegateHelper().stopDelegateShellPermissionIdentity(uid);
     }
 
     @Override
-    public List<String> getDelegatedShellPermissions() {
-        return getAccessCheckDelegateHelper().getDelegatedShellPermissions();
+    public List<String> getDelegatedShellPermissions(int uid) {
+        return getAccessCheckDelegateHelper().getDelegatedShellPermissions(uid);
     }
 
     @Override
@@ -20328,12 +21248,29 @@ public class ActivityManagerService extends IActivityManager.Stub
             final ProcessRecord app = (ProcessRecord) appInternal;
             mCachedAppOptimizer.onOomAdjustChanged(oldAdj, newAdj, app);
             app.setVerifiedAdj(INVALID_ADJ);
+            app.onOomAdjUpdated(newAdj);
+            mProcessStateInfoMap.updateProcState(app.getPid(), newAdj, app.getSetProcState(),
+                    app.getLastProcStateChangeTime());
         }
 
         @Override
-        public void onProcessFreezabilityChanged(ProcessRecordInternal app, boolean freezePolicy,
-                @OomAdjReason int oomAdjReason, boolean immediate, @OomAdjust int oldOomAdj,
-                @OomAdjust int newOomAdj) {
+        public void batchSetOomAdj(ArrayList<ProcessRecordInternal> procsToOomAdj) {
+            ProcessList.batchSetOomAdj(procsToOomAdj);
+        }
+
+        @Override
+        public void setOomAdj(int pid, int uid, @OomAdjust int adj, boolean forLmkdOnly) {
+            ProcessList.setOomAdj(pid, uid, adj, forLmkdOnly);
+        }
+
+        @Override
+        public void onProcessFreezabilityChanged(@NonNull ProcessRecordInternal appInternal,
+                boolean freezePolicy, @OomAdjReason int oomAdjReason, boolean immediate,
+                @OomAdjust int oldOomAdj, @OomAdjust int newOomAdj) {
+            // ProcessRecord is the only derived class of the abstract ProcessRecordInternal class,
+            // so it's safe to cast the type.
+            final ProcessRecord app = (ProcessRecord) appInternal;
+
             if (!mCachedAppOptimizer.useFreezer()) {
                 return;
             }
@@ -20401,50 +21338,52 @@ public class ActivityManagerService extends IActivityManager.Stub
             }
 
             if (freezePolicy) {
-                if (!com.android.server.notification.Flags.allowFreezingIdleNls()
-                        && newOomAdj < CACHED_APP_MIN_ADJ) {
-                    Slog.wtfStack(TAG, "Unexpected non-cached process may get frozen soon: "
-                            + " name: " + app.processName
-                            + " newOomAdj: " + newOomAdj
-                            + " oldOomAdj: " + oldOomAdj
-                            + " curRawAdj: " + app.getCurRawAdj()
-                            + " maxAdj: " + app.getMaxAdj()
-                            + " adjType: " + app.getAdjType()
-                            + " adjTarget: " + app.getAdjTarget()
-                            + " adjSource: " + app.getAdjSource()
-                            + " adjSourcePrcState: " + app.getAdjSourceProcState()
-                            + " serviceB: " + app.isServiceB()
-                            + " procState: " + app.getProcState()
-                            + " curRawProcState: " + app.getCurRawProcState()
-                            + " curSchedGroup: " + app.getCurrentSchedulingGroup());
-                }
                 // This process should be frozen.
                 if (immediate && !app.isFrozen()) {
                     // And it will be frozen immediately.
-                    mCachedAppOptimizer.freezeAppAsyncAtEarliestLSP((ProcessRecord) app);
+                    mCachedAppOptimizer.freezeAppAsyncAtEarliestLSP(app);
                 } else if (!app.isFrozen() && !app.isPendingFreeze()) {
-                    mCachedAppOptimizer.freezeAppAsyncLSP((ProcessRecord) app);
+                    mCachedAppOptimizer.freezeAppAsyncLSP(app);
                 }
             } else {
                 // This process should not be frozen.
                 if (app.isFrozen() || app.isPendingFreeze()) {
-                    mCachedAppOptimizer.unfreezeAppLSP((ProcessRecord) app,
+                    mCachedAppOptimizer.unfreezeAppLSP(app,
                             CachedAppOptimizer.getUnfreezeReasonCodeFromOomAdjReason(oomAdjReason));
                 }
             }
         }
 
         @Override
-        public void onProcStateUpdated(ProcessRecordInternal appInternal,
+        public void onProcStateUpdated(@NonNull ProcessRecordInternal appInternal,
                 @ActivityManager.ProcessState int oldProcState,
                 @ActivityManager.ProcessState int newProcState,
                 @OomAdjust int newOomAdj,
-                long now, long nowElapsed, boolean forceUpdatePssTime, boolean doingAll,
-                boolean reportDebugMsgs) {
+                @OomAdjust int curRawAdj,
+                long now, long nowElapsed, boolean doingAll, boolean reportDebugMsgs) {
+            // ProcessRecord is the only derived class of the abstract ProcessRecordInternal class,
+            // so it's safe to cast the type.
             final ProcessRecord app = (ProcessRecord) appInternal;
 
+            boolean forceUpdatePssTime = false;
+            if (oldProcState == PROCESS_STATE_NONEXISTENT
+                    || ProcessList.procStatesDifferForMem(newProcState, oldProcState)) {
+                app.setLastStateTime(now);
+                forceUpdatePssTime = true;
+                if (DEBUG_PSS) {
+                    Slog.d(TAG_PSS, "Process state change from "
+                            + ActivityManager.procStateToString(oldProcState) + " to "
+                            + ActivityManager.procStateToString(newProcState) + " next pss in "
+                            + (app.getNextPssTime() - now) + ": " + app);
+                }
+            }
+
+            if (oldProcState != newProcState) {
+                app.setLastProcStateChangeTime(now);
+            }
+
             synchronized (mAppProfiler.mProfilerLock) {
-                app.mProfile.updateProcState(app, newProcState, newOomAdj);
+                app.mProfile.updateProcState(app, newProcState, newOomAdj, curRawAdj);
                 mAppProfiler.updateNextPssTimeLPf(newProcState, app.mProfile, now,
                         forceUpdatePssTime);
             }
@@ -20458,13 +21397,16 @@ public class ActivityManagerService extends IActivityManager.Stub
             if (oldProcState != newProcState) {
                 if (reportDebugMsgs) {
                     String msg = "Proc state change of " + app.processName
-                            + " to " + ProcessList.makeProcStateString(newProcState)
+                            + " to " + ActivityManager.procStateToString(newProcState)
                             + " (" + newProcState + ")" + ": " + app.getAdjType();
                     Slog.d(TAG_OOM_ADJ, msg);
                     reportOomAdjMessageLocked(msg);
                 }
 
                 app.onProcStateUpdated(newProcState);
+
+                mProcessStateInfoMap.updateProcState(app.getPid(), newOomAdj, newProcState,
+                        app.getLastProcStateChangeTime());
 
                 final boolean oldImportant = oldProcState < PROCESS_STATE_SERVICE;
                 final boolean newImportant = newProcState < PROCESS_STATE_SERVICE;
@@ -20480,21 +21422,18 @@ public class ActivityManagerService extends IActivityManager.Stub
                 // Must be called before updating setProcState
                 maybeUpdateUsageStatsLSP(app, oldProcState, newProcState, nowElapsed);
             } else {
-                final boolean fgsInteractionChangeEnabled = app.getCachedCompatChange(
-                        CACHED_COMPAT_CHANGE_USE_SHORT_FGS_USAGE_INTERACTION_TIME);
-                final long interactionThreshold = fgsInteractionChangeEnabled
-                        ? mConstants.USAGE_STATS_INTERACTION_INTERVAL_POST_S
-                        : mConstants.USAGE_STATS_INTERACTION_INTERVAL_PRE_S;
                 if (app.getHasReportedInteraction()) {
                     // For apps that sit around for a long time in the interactive state, we need
                     // to report this at least once a day so they don't go idle.
-                    if ((nowElapsed - app.getInteractionEventTime()) > interactionThreshold) {
+                    if ((nowElapsed - app.getInteractionEventTime())
+                            > mConstants.USAGE_STATS_INTERACTION_INTERVAL) {
                         maybeUpdateUsageStatsLSP(app, oldProcState, newProcState, nowElapsed);
                     }
                 } else {
                     // For foreground services that sit around for a long time but are not
                     // interacted with.
-                    if ((nowElapsed - app.getFgInteractionTime()) > interactionThreshold) {
+                    if ((nowElapsed - app.getFgInteractionTime())
+                            > mConstants.USAGE_STATS_INTERACTION_INTERVAL) {
                         maybeUpdateUsageStatsLSP(app, oldProcState, newProcState, nowElapsed);
                     }
                 }
@@ -20503,12 +21442,29 @@ public class ActivityManagerService extends IActivityManager.Stub
 
         @Override
         public void onProcessGroupUpdated(ProcessRecordInternal app, int group) {
-            setProcessGroup(app.getPid(), group, app.processName);
-            mPhantomProcessList.setProcessGroupForPhantomProcessOfApp((ProcessRecord) app, group);
+            setProcessGroup(app.getCgroupUid(), app.getPid(), group, app.processName);
+            if (app instanceof ProcessRecord) {
+                mPhantomProcessList.setProcessGroupForPhantomProcessOfApp(
+                        (ProcessRecord) app, group);
+            }
         }
 
         @Override
-        public void onProcessChanged(ProcessRecordInternal app, int changes) {
+        @GuardedBy({"ActivityManagerService.this", "ActivityManagerService.this.mProcLock"})
+        public void onSchedGroupChanged(@NonNull ProcessRecordInternal appInternal,
+                @SchedGroup int newSchedGroup) {
+            // ProcessRecord is the only derived class of the abstract ProcessRecordInternal class,
+            // so it's safe to cast the type.
+            final ProcessRecord app = (ProcessRecord) appInternal;
+            app.onSchedGroupUpdated(newSchedGroup);
+        }
+
+        @Override
+        public void onProcessChanged(@NonNull ProcessRecordInternal appInternal, int changes) {
+            // ProcessRecord is the only derived class of the abstract ProcessRecordInternal class,
+            // so it's safe to cast the type.
+            final ProcessRecord app = (ProcessRecord) appInternal;
+
             if (DEBUG_PROCESS_OBSERVERS) {
                 Slog.i(TAG_PROCESS_OBSERVERS, "Changes in " + app + ": " + changes);
             }
@@ -20555,16 +21511,7 @@ public class ActivityManagerService extends IActivityManager.Stub
                 mAtmInternal.scheduleDestroyAllActivities("always-finish");
             }
 
-            synchronized (mProcessStats.mLock) {
-                final long nowUptime = SystemClock.uptimeMillis();
-                if (mProcessStats.shouldWriteNowLocked(nowUptime)) {
-                    mHandler.post(new ActivityManagerService.ProcStatsRunnable(
-                            ActivityManagerService.this, mProcessStats));
-                }
-
-                // Run this after making sure all procstates are updated.
-                mProcessStats.updateTrackingAssociationsLocked(adjSeq, nowUptime);
-            }
+            mProcStatsUpdater.completeUpdate(adjSeq, SystemClock.uptimeMillis());
         }
 
         @Override
@@ -20691,8 +21638,6 @@ public class ActivityManagerService extends IActivityManager.Stub
         if (mUsageStatsService == null) {
             return;
         }
-        final boolean fgsInteractionChangeEnabled = app.getCachedCompatChange(
-                CACHED_COMPAT_CHANGE_USE_SHORT_FGS_USAGE_INTERACTION_TIME);
         boolean isInteraction;
         // To avoid some abuse patterns, we are going to be careful about what we consider
         // to be an app interaction.  Being the top activity doesn't count while the display
@@ -20705,21 +21650,17 @@ public class ActivityManagerService extends IActivityManager.Stub
                 app.setFgInteractionTime(nowElapsed);
                 isInteraction = false;
             } else {
-                final long interactionTime = fgsInteractionChangeEnabled
-                        ? mConstants.SERVICE_USAGE_INTERACTION_TIME_POST_S
-                        : mConstants.SERVICE_USAGE_INTERACTION_TIME_PRE_S;
-                isInteraction = nowElapsed > app.getFgInteractionTime() + interactionTime;
+                isInteraction = nowElapsed > app.getFgInteractionTime()
+                        + mConstants.SERVICE_USAGE_INTERACTION_TIME;
             }
         } else {
             isInteraction = newProcState <= PROCESS_STATE_IMPORTANT_FOREGROUND;
             app.setFgInteractionTime(0);
         }
-        final long interactionThreshold = fgsInteractionChangeEnabled
-                ? mConstants.USAGE_STATS_INTERACTION_INTERVAL_POST_S
-                : mConstants.USAGE_STATS_INTERACTION_INTERVAL_PRE_S;
         if (isInteraction
                 && (!app.getHasReportedInteraction()
-                || (nowElapsed - app.getInteractionEventTime()) > interactionThreshold)) {
+                || (nowElapsed - app.getInteractionEventTime())
+                > mConstants.USAGE_STATS_INTERACTION_INTERVAL)) {
             app.setInteractionEventTime(nowElapsed);
             final String[] packages = app.getProcessPackageNames();
             if (packages != null) {
@@ -20750,6 +21691,30 @@ public class ActivityManagerService extends IActivityManager.Stub
         } catch (Exception e) {
             if (DEBUG_ALL) {
                 Slog.w(TAG, "Failed setting process group of " + pid + " to " + group, e);
+            }
+        } finally {
+            if (traceEnabled) {
+                Trace.traceEnd(Trace.TRACE_TAG_ACTIVITY_MANAGER);
+            }
+        }
+    }
+
+    static void setProcessGroup(int uid, int pid, int group, String processName) {
+        if (pid == ActivityManagerService.MY_PID) {
+            // Skip setting the process group for system_server, keep it as default.
+            return;
+        }
+        final boolean traceEnabled = Trace.isTagEnabled(Trace.TRACE_TAG_ACTIVITY_MANAGER);
+        if (traceEnabled) {
+            Trace.traceBegin(Trace.TRACE_TAG_ACTIVITY_MANAGER, "setProcessGroup "
+                    + processName + " (uid: " + uid + ") to " + group);
+        }
+        try {
+            android.os.Process.setProcessGroup(uid, pid, group);
+        } catch (Exception e) {
+            if (DEBUG_ALL) {
+                Slog.w(TAG, "Failed setting process group of " + pid + " (uid: " + uid
+                        + ") to " + group, e);
             }
         } finally {
             if (traceEnabled) {
@@ -21075,13 +22040,25 @@ public class ActivityManagerService extends IActivityManager.Stub
      * @param intent The given intent
      */
     public void addCreatorToken(@Nullable Intent intent, String creatorPackage) {
-        if (!preventIntentRedirect()) return;
+        addCreatorToken(intent, creatorPackage, false);
+    }
+
+    /**
+     * Add a creator token for all embedded intents (stored as extra) of the given intent.
+     *
+     * @param intent The given intent
+     * @param creatorPackage the package name of the creator app.
+     * @param alwaysStamp if true, always stamp the creator token even if the creator is same as
+     *                    target.
+     */
+    public void addCreatorToken(@Nullable Intent intent, String creatorPackage,
+            boolean alwaysStamp) {
         if (intent == null) return;
 
         int callingUid = Binder.getCallingUid();
         if (((intent.getExtendedFlags() & Intent.EXTENDED_FLAG_NESTED_INTENT_KEYS_COLLECTED) == 0)
                 && intent.getExtras() != null && intent.getExtras().hasIntent()) {
-            Slog.wtf(
+            Slog.w(
                     TAG,
                     "[IntentRedirect Hardening] The intent does not have its nested keys collected"
                         + " as a preparation for creating intent creator tokens. Intent: "
@@ -21090,17 +22067,14 @@ public class ActivityManagerService extends IActivityManager.Stub
                             + creatorPackage);
             FrameworkStatsLog.write(EXTRA_INTENT_KEYS_COLLECTED_ON_SERVER, callingUid);
 
-            if (preventIntentRedirectCollectNestedKeysOnServerIfNotCollected()) {
-                // this flag will be ramped to public.
-                intent.collectExtraIntentKeys(true);
-            }
+            intent.collectExtraIntentKeys(true);
         }
 
         String targetPackage = intent.getComponent() != null
                 ? intent.getComponent().getPackageName()
-                : intent.getPackage();
-        final boolean isCreatorSameAsTarget = creatorPackage != null && creatorPackage.equals(
-                targetPackage);
+                : null;
+        final boolean isCreatorSameAsTarget = !alwaysStamp && creatorPackage != null
+                && creatorPackage.equals(targetPackage);
         final boolean noExtraIntentKeys =
                 intent.getExtraIntentKeys() == null || intent.getExtraIntentKeys().isEmpty();
         final int creatorUid = noExtraIntentKeys ? DEFAULT_INTENT_CREATOR_UID : callingUid;
@@ -21228,15 +22202,15 @@ public class ActivityManagerService extends IActivityManager.Stub
     }
 
     /** Notifies the app about a potential ANR. */
-    public void notifyAnrWarning(
-            int uid,
-            int anrId,
-            int anrType,
-            long consumedTimeMs,
-            long timeoutMs,
-            String description) {
-        UUID errorId = mTraceErrorLogger.getOrCreateErrorId(anrId);
-        mAnrWarningController.notifyAnrWarning(
-                uid, anrId, errorId, anrType, consumedTimeMs, timeoutMs, description);
+    public TimeoutRecord notifyAnrWarning(int uid, int originationId, int anrType,
+            long consumedTimeMs, long timeoutMs, String description) {
+        long endUptimeMs = SystemClock.uptimeMillis() - consumedTimeMs + timeoutMs;
+        TimeoutRecord record = mTimeoutRecordTracker.getOrCreateTimeoutRecord(
+                originationId, anrType, endUptimeMs);
+        record.setWarningMs(consumedTimeMs);
+        record.setExpectedTimeoutMs(timeoutMs);
+        record.setReason(description);
+        mAnrWarningController.notifyAnrWarning(uid, record);
+        return record;
     }
 }

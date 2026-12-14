@@ -186,6 +186,14 @@ body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; ove
 .panel-tools { margin-left: auto; display: flex; align-items: center; align-self: center; flex: none; }
 .panel-tools:empty { display: none; }
 .panel-tools .zoom-ui { position: static; backdrop-filter: none; }
+/* Archify 交互版入口：跟在缩放控件后面，同一行右侧 */
+.archify-link {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 8px; margin-right: 6px;
+  font: 11px/1 var(--mono); color: var(--tx-2); text-decoration: none;
+  border: 1px solid var(--line); border-radius: 5px; background: transparent; white-space: nowrap;
+}
+.archify-link:hover { color: var(--tx); border-color: var(--accent, #4c8dff); }
+.archify-link[hidden] { display: none; }
 .panel-hd h2 { margin: 0; font-size: 14px; font-weight: 600; letter-spacing: 0.01em; }
 .hint { font-size: 11.5px; color: var(--tx-3); }
 /* 两列面板各自按内容高度排布，顶部对齐（默认 stretch 会把较短的那个拉高/错位） */

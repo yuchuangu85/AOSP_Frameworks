@@ -204,6 +204,13 @@ function renderArch() {
   if (!box) return;
   box.innerHTML = P.diagrams.arch;
   initZoomPan('#diagram-arch');
+  // Archify 交互版是独立产物：文件名来自构建期，没有生成时不给入口（避免 404）
+  const link = $('#archify-link');
+  if (link) {
+    const href = (P.detail || {}).archify || '';
+    link.hidden = !href;
+    if (href) link.setAttribute('href', href);
+  }
 }
 
 /* ------------------------------ overview */

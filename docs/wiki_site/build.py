@@ -1012,6 +1012,11 @@ def main():
             'flow': bool(topic.get('flowDetail')),
             'legacy': [k for k, key in (('架构', 'archGrid'), ('时序', 'seqDetail'), ('流程', 'flowDetail'))
                        if not topic.get(key)],
+            # Archify 交互版架构图是独立产物：只有它存在时才让架构面板显示入口，
+            # 否则其余主题会链到一个 404。
+            # Archify 交互版文件名按主题 slug 生成；不存在时为空串，面板不显示入口
+            'archify': (TOPIC_SLUG + '-archify.html')
+                       if os.path.exists(os.path.join(DIST, TOPIC_SLUG + '-archify.html')) else '',
         },
         'stats': {
             'steps': len(topic['steps']),

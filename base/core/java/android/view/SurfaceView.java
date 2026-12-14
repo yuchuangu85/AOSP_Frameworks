@@ -18,15 +18,16 @@ package android.view;
 
 import static android.view.flags.Flags.FLAG_DEPRECATE_SURFACE_VIEW_Z_ORDER_APIS;
 import static android.view.flags.Flags.FLAG_SURFACE_VIEW_GET_SURFACE_PACKAGE;
-import static android.view.flags.Flags.FLAG_SURFACE_VIEW_SET_BLUR_REGIONS;
 import static android.view.flags.Flags.FLAG_SURFACE_VIEW_SET_COMPOSITION_ORDER;
 import static android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
 import static android.view.WindowManagerPolicyConstants.APPLICATION_MEDIA_OVERLAY_SUBLAYER;
 import static android.view.WindowManagerPolicyConstants.APPLICATION_MEDIA_SUBLAYER;
 import static android.view.WindowManagerPolicyConstants.APPLICATION_PANEL_SUBLAYER;
 
+import android.annotation.CallbackExecutor;
 import android.annotation.FlaggedApi;
 import android.annotation.FloatRange;
+import android.annotation.Hide;
 import android.annotation.IntDef;
 import android.annotation.NonNull;
 import android.annotation.Nullable;
@@ -75,6 +76,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
@@ -141,7 +143,8 @@ import java.util.function.Consumer;
  * alpha to the surface content directly.
  */
 public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCallback {
-    /** @hide */
+
+    @Hide
     @Retention(RetentionPolicy.SOURCE)
     @IntDef(prefix = {"SURFACE_LIFECYCLE_"},
             value = {SURFACE_LIFECYCLE_DEFAULT,
@@ -207,7 +210,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
 
     SurfaceControl mSurfaceControl;
     SurfaceControl mBackgroundControl;
-    private boolean mDisableBackgroundLayer = false;
+    private boolean mEnableBackgroundLayer = true;
 
     @SurfaceLifecycleStrategy
     private int mRequestedSurfaceLifecycleStrategy = SURFACE_LIFECYCLE_DEFAULT;
@@ -290,6 +293,10 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
     int mSurfaceWidth = -1;
     int mSurfaceHeight = -1;
     float mCornerRadius;
+    private boolean mTransparencyVerificationRequired = false;
+    private boolean mTransparencyVerificationDispatchInput = false;
+    private boolean mRequestedTransparencyVerification = false;
+    private boolean mRequestedTransparencyVerificationDispatchInput = false;
     @UnsupportedAppUsage(
             maxTargetSdk = Build.VERSION_CODES.TIRAMISU,
             publicAlternatives = "Use {@code SurfaceHolder.Callback#surfaceChanged} "
@@ -336,6 +343,10 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
 
     private SurfaceControl mBlastSurfaceControl;
     private BLASTBufferQueue mBlastBufferQueue;
+    private boolean mUseBlastBufferQueueAidl =
+            com.android.graphics.libgui.flags.Flags.useBlastBufferQueueAidl();
+    private boolean mUseRemoteBlastBufferQueue =
+            com.android.graphics.libgui.flags.Flags.useRemoteBlastBufferQueue();
 
     private final ConcurrentLinkedQueue<WindowManager.LayoutParams> mEmbeddedWindowParams =
             new ConcurrentLinkedQueue<>();
@@ -482,12 +493,71 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
                 }
             });
         }
+
+        @Override
+        public void requestRectangleOnScreen(Rect rectangle, int source) {
+            SurfaceView sv;
+            synchronized (this) {
+                sv = mSurfaceView;
+            }
+            if (sv == null) {
+                return;
+            }
+            sv.runOnUiThread(() -> {
+                if (!sv.isAttachedToWindow()) {
+                    return;
+                }
+                sv.requestRectangleOnScreen(rectangle, false /* immediate */, source);
+            });
+        }
+
+        @Override
+        public void setTransparencyVerificationRequired(boolean required, boolean dispatchInput) {
+            SurfaceView sv;
+            synchronized (this) {
+                sv = mSurfaceView;
+            }
+            if (sv == null) {
+                return;
+            }
+            sv.post(() -> {
+                sv.setTransparencyVerification(required, dispatchInput);
+            });
+        }
+    }
+
+    private void setTransparencyVerification(boolean required, boolean dispatchInput) {
+        mRequestedTransparencyVerification = required;
+        mRequestedTransparencyVerificationDispatchInput = dispatchInput;
+        updateTransparencyVerification();
+    }
+
+    private void updateTransparencyVerification() {
+        boolean required = mRequestedTransparencyVerification && !isAboveParent()
+                && mSurfaceControl != null && surfaceShouldExist();
+
+        if (mTransparencyVerificationRequired == required
+                && mTransparencyVerificationDispatchInput
+                == mRequestedTransparencyVerificationDispatchInput) {
+            return;
+        }
+
+        final ViewRootImpl vri = getViewRootImpl();
+        if (vri == null) {
+            return;
+        }
+        vri.requestTransparencyVerification(this, required,
+                mRequestedTransparencyVerificationDispatchInput);
+        mTransparencyVerificationRequired = required;
+        mTransparencyVerificationDispatchInput = mRequestedTransparencyVerificationDispatchInput;
+    }
+
+    private void resetTransparencyVerification() {
+        setTransparencyVerification(false, false);
     }
 
     private final SurfaceControlViewHostParent mSurfaceControlViewHostParent =
             new SurfaceControlViewHostParent();
-
-    private final boolean mRtDrivenClipping = Flags.clipSurfaceviews();
 
     public SurfaceView(Context context) {
         this(context, null);
@@ -502,15 +572,15 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
     }
 
     public SurfaceView(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
-        this(context, attrs, defStyleAttr, defStyleRes, false);
+        this(context, attrs, defStyleAttr, defStyleRes, true /* enableBackgroundLayer */);
     }
 
-    /** @hide */
+    @Hide
     public SurfaceView(@NonNull Context context, @Nullable AttributeSet attrs, int defStyleAttr,
-            int defStyleRes, boolean disableBackgroundLayer) {
+            int defStyleRes, boolean enableBackgroundLayer) {
         super(context, attrs, defStyleAttr, defStyleRes);
         setWillNotDraw(true);
-        mDisableBackgroundLayer = disableBackgroundLayer;
+        mEnableBackgroundLayer = enableBackgroundLayer;
     }
 
     /**
@@ -625,9 +695,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      *
      * <p class="note"><strong>Note:</strong> Alpha value of the view is ignored and the underlying
      * surface is rendered opaque by default.</p>
-     *
-     * @hide
      */
+    @Hide
     public void setUseAlpha() {
         // TODO(b/241474646): Remove me
         return;
@@ -647,7 +716,6 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      * @see BlurRegion
      * @see #getBlurRegions()
      */
-    @FlaggedApi(FLAG_SURFACE_VIEW_SET_BLUR_REGIONS)
     public void setBlurRegions(@Nullable Collection<BlurRegion> blurRegions) {
         mBlurRegions = new ArrayList<>();
         if (blurRegions != null) {
@@ -674,7 +742,6 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      * @see BlurRegion
      * @see #setBlurRegions(Collection)
      */
-    @FlaggedApi(FLAG_SURFACE_VIEW_SET_BLUR_REGIONS)
     @NonNull
     public List<BlurRegion> getBlurRegions() {
         return mBlurRegions;
@@ -731,6 +798,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
         // OpenGL. A developer will probably create a new GLSurfaceView, and let it manage
         // the lifecycle. Instead of attaching it to a view, they can just pass
         // the SurfaceHolder forward, most live wallpapers do it.
+        resetTransparencyVerification();
         if (viewRoot != null) {
             viewRoot.removeSurfaceChangedCallback(this);
         }
@@ -764,7 +832,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
         setMeasuredDimension(width, height);
     }
 
-    /** @hide */
+    @Hide
     @Override
     @UnsupportedAppUsage
     protected boolean setFrame(int left, int top, int right, int bottom) {
@@ -829,11 +897,11 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      * the bounds set by {@link #setClipBounds(Rect)} are applied to the surface as window-crop.
      *
      * @param enabled whether to enable surface clipping
-     * @hide
      */
+    @Hide
     public void setEnableSurfaceClipping(boolean enabled) {
         mClipSurfaceToBounds = enabled;
-        if (mRtDrivenClipping && isHardwareAccelerated()) {
+        if (isHardwareAccelerated()) {
             replacePositionUpdateListener(mSurfaceWidth, mSurfaceHeight, mBlurRegions);
         }
         invalidate();
@@ -843,7 +911,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
     public void setClipBounds(Rect clipBounds) {
         super.setClipBounds(clipBounds);
 
-        if (mRtDrivenClipping && isHardwareAccelerated()) {
+        if (isHardwareAccelerated()) {
             replacePositionUpdateListener(mSurfaceWidth, mSurfaceHeight, mBlurRegions);
             return;
         }
@@ -902,8 +970,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      * underlying surface, as well as the corners of the hole created to expose the surface.
      *
      * @param cornerRadius the new radius of the corners in pixels
-     * @hide
      */
+    @Hide
     public void setCornerRadius(float cornerRadius) {
         mCornerRadius = cornerRadius;
         if (mCornerRadius > 0f && mRoundedViewportPaint == null) {
@@ -911,7 +979,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
             mRoundedViewportPaint.setBlendMode(BlendMode.CLEAR);
             mRoundedViewportPaint.setColor(0);
         }
-        if (mRtDrivenClipping && isHardwareAccelerated()) {
+        if (isHardwareAccelerated()) {
             replacePositionUpdateListener(mSurfaceWidth, mSurfaceHeight, mBlurRegions);
         }
         invalidate();
@@ -921,8 +989,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      * Returns the corner radius for the SurfaceView.
 
      * @return the radius of the corners in pixels
-     * @hide
      */
+    @Hide
     public float getCornerRadius() {
         return mCornerRadius;
     }
@@ -1009,9 +1077,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
 
     /**
      * @return Whether the surface backing this view appears on top of its parent.
-     *
-     * @hide
      */
+    @Hide
     public boolean isZOrderedOnTop() {
         return mRequestedSubLayer > 0;
     }
@@ -1030,11 +1097,10 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      * @param allowDynamicChange Whether this can happen after the surface is created.
      * @return Whether the Z ordering changed.
      *
-     * @hide
-     *
      * @deprecated Use {@link #setCompositionOrder(int)} instead. It provides more control
      * over the Z ordering behavior.
      */
+    @Hide
     @Deprecated
     public boolean setZOrderedOnTop(boolean onTop, boolean allowDynamicChange) {
         final int subLayer;
@@ -1154,8 +1220,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      *
      * @param handle The non-null {@link PictureProfileHandle} to send to the layer.
      * @throws IllegalArgumentException if the provided handle is null.
-     * @hide
      */
+    @Hide
     public void sendPictureProfileHandle(PictureProfileHandle handle) {
         if (handle == null) {
             throw new IllegalArgumentException("PictureProfileHandle is null");
@@ -1177,7 +1243,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
             return;
         }
         if ((mSubLayer < 0) && ((mSurfaceFlags & SurfaceControl.OPAQUE) != 0)
-                && !mDisableBackgroundLayer) {
+                && mEnableBackgroundLayer) {
             t.show(mBackgroundControl);
         } else {
             t.hide(mBackgroundControl);
@@ -1191,23 +1257,18 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
         return t;
     }
 
-    private void updateBlurRegions(Transaction t, ArrayList<BlurRegion> blurRegions, int offsetX,
-            int offsetY, float scaleX, float scaleY) {
+    private void updateBlurRegions(Transaction t, ArrayList<BlurRegion> blurRegions,
+            int offsetX, int offsetY, float scaleX, float scaleY) {
         if (mSurfaceControl == null || mBlastSurfaceControl == null) {
             return;
         }
-        final int regionCount = blurRegions.size();
-        if (regionCount == 0) {
-            t.setBlurRegions(mSurfaceControl, new float[0][]);
+        if (blurRegions == null || blurRegions.isEmpty()) {
+            t.setBlurRegions(mSurfaceControl, (ArrayList<BlurRegion>) null, offsetX, offsetY,
+                    scaleX, scaleY);
             return;
         }
-        float[][] requestedBlurRegions = new float[regionCount][];
-        int index = 0;
-        for (BlurRegion region : blurRegions) {
-            requestedBlurRegions[index++] = region.toFloatArray(offsetX, offsetY, scaleX, scaleY);
-        }
         t.setRelativeLayer(mBlastSurfaceControl, mSurfaceControl, -1);
-        t.setBlurRegions(mSurfaceControl, requestedBlurRegions);
+        t.setBlurRegions(mSurfaceControl, blurRegions, offsetX, offsetY, scaleX, scaleY);
     }
 
     private void releaseSurfaces(boolean releaseSurfacePackage) {
@@ -1302,7 +1363,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
             updateBackgroundVisibility(surfaceUpdateTransaction);
             updateBackgroundColor(surfaceUpdateTransaction);
             if (blurRegionsChanged || creating || positionChanged) {
-                if (!isHardwareAccelerated() || !mRtDrivenClipping) {
+                if (!isHardwareAccelerated()) {
                     updateBlurRegions(surfaceUpdateTransaction, mBlurRegions, mScreenRect.left,
                             mScreenRect.top,
                             getScaleX(),
@@ -1314,10 +1375,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
             if (hdrHeadroomChanged || creating) {
                 surfaceUpdateTransaction.setDesiredHdrHeadroom(
                         mBlastSurfaceControl, mHdrHeadroom);
-                if (android.view.flags.Flags.surfaceViewMaxHdrHeadroom()) {
-                    surfaceUpdateTransaction.setDesiredMaxHdrHeadroom(
-                            mSurfaceControl, mHdrHeadroom);
-                }
+                surfaceUpdateTransaction.setDesiredMaxHdrHeadroom(
+                        mSurfaceControl, mHdrHeadroom);
             }
             if (pictureProfileHandle != null) {
                 surfaceUpdateTransaction.setPictureProfileHandle(
@@ -1335,6 +1394,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
                     surfaceUpdateTransaction.setAlpha(mSurfaceControl, 1.f);
                 }
                 updateRelativeZ(surfaceUpdateTransaction);
+                updateTransparencyVerification();
             }
 
             surfaceUpdateTransaction.setCornerRadius(mSurfaceControl, mCornerRadius);
@@ -1343,7 +1403,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
             }
             if (sizeChanged || creating || !isHardwareAccelerated()) {
 
-                if (!mRtDrivenClipping || !isHardwareAccelerated()) {
+                if (!isHardwareAccelerated()) {
                     // Set a window crop when creating the surface or changing its size to
                     // crop the buffer to the surface size since the buffer producer may
                     // use SCALING_MODE_SCALE and submit a larger size than the surface
@@ -1356,8 +1416,11 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
                     }
                 }
 
-                surfaceUpdateTransaction.setDestinationFrame(mBlastSurfaceControl, mSurfaceWidth,
-                            mSurfaceHeight);
+                if (!Flags.rotatedClipWorkaroundSurfaceviews()
+                        || !isHardwareAccelerated()) {
+                    surfaceUpdateTransaction.setDestinationFrame(
+                            mBlastSurfaceControl, mSurfaceWidth, mSurfaceHeight);
+                }
 
                 if (isHardwareAccelerated()) {
                     // This will consume the passed in transaction and the transaction will be
@@ -1420,7 +1483,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
         return mVisible || (!respectVisibility && mAttachedToWindow);
     }
 
-    /** @hide */
+    @Hide
     protected void updateSurface() {
         if (!mHaveFrame) {
             if (DEBUG) {
@@ -1434,9 +1497,11 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
             return;
         }
 
-        if (viewRoot.mSurface == null || !viewRoot.mSurface.isValid()) {
+        if (viewRoot.mSurface == null
+                || (!viewRoot.mSurface.isValid() && !viewRoot.isIpcRenderingEnabled())) {
             notifySurfaceDestroyed();
             releaseSurfaces(false /* releaseSurfacePackage*/);
+            updateTransparencyVerification();
             return;
         }
 
@@ -1540,6 +1605,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
                     final String name = Integer.toHexString(System.identityHashCode(this))
                             + " " + getName();
                     createBlastSurfaceControls(viewRoot, name, surfaceUpdateTransaction);
+                    updateTransparencyVerification();
                 } else if (mSurfaceControl == null) {
                     return;
                 }
@@ -1552,9 +1618,14 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
                 SyncBufferTransactionCallback syncBufferTransactionCallback = null;
                 if (shouldSyncBuffer) {
                     syncBufferTransactionCallback = new SyncBufferTransactionCallback();
-                    mBlastBufferQueue.syncNextTransaction(
-                            false /* acquireSingleBuffer */,
-                            syncBufferTransactionCallback::onTransactionReady);
+                    if (mUseBlastBufferQueueAidl) {
+                        mBlastBufferQueue.aidlSyncNextTransaction(
+                                false /* acquireSingleBuffer */, syncBufferTransactionCallback);
+                    } else {
+                        mBlastBufferQueue.syncNextTransaction(
+                                false /* acquireSingleBuffer */,
+                                syncBufferTransactionCallback);
+                    }
                 }
 
                 final boolean realSizeChanged = performSurfaceTransaction(viewRoot, translator,
@@ -1579,6 +1650,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
                                         && (visibleChanged || lifecycleNewlyRespectsVisibility))) {
                             mSurfaceCreated = false;
                             notifySurfaceDestroyed();
+                            updateTransparencyVerification();
                         }
                     }
 
@@ -1635,6 +1707,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
                     mIsCreating = false;
                     if (mSurfaceControl != null && !mSurfaceCreated) {
                         releaseSurfaces(false /* releaseSurfacePackage*/);
+                        updateTransparencyVerification();
                     }
                 }
             } catch (Exception ex) {
@@ -1647,16 +1720,12 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
         }
     }
 
-    /**
-     * @hide
-     */
+    @Hide
     public SurfaceControl getRenderingSurfaceControl() {
         return mBlastSurfaceControl;
     }
 
-    /**
-     * @hide
-     */
+    @Hide
     public String getName() {
         final String name;
         if (mOverrideName != null) {
@@ -1668,9 +1737,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
         return "SurfaceView[" + name + "]";
     }
 
-    /**
-     * @hide
-     */
+    @Hide
     public void setOverrideName(@Nullable String name) {
         mOverrideName = name;
     }
@@ -1692,7 +1759,11 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
         redrawNeededAsync(callbacks, () -> {
             Transaction t = null;
             if (mBlastBufferQueue != null) {
-                mBlastBufferQueue.stopContinuousSyncTransaction();
+                if (mUseBlastBufferQueueAidl) {
+                    mBlastBufferQueue.aidlStopContinuousSyncTransaction();
+                } else {
+                    mBlastBufferQueue.stopContinuousSyncTransaction();
+                }
                 t = syncBufferTransactionCallback.waitForTransaction();
             }
 
@@ -1724,9 +1795,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
         sch.dispatchSurfaceRedrawNeededAsync(mSurfaceHolder, callbacks);
     }
 
-    /**
-     * @hide
-     */
+    @Hide
     @Override
     public void vriDrawStarted(boolean isWmSync) {
         ViewRootImpl viewRoot = getViewRootImpl();
@@ -1740,7 +1809,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
         }
     }
 
-    private static class SyncBufferTransactionCallback {
+    private static class SyncBufferTransactionCallback
+            extends android.gui.ITransactionReadyCallback.Stub {
         private final CountDownLatch mCountDownLatch = new CountDownLatch(1);
         private Transaction mTransaction;
 
@@ -1752,7 +1822,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
             return mTransaction;
         }
 
-        void onTransactionReady(Transaction t) {
+        @Override
+        public void onTransactionReady(Transaction t) {
             mTransaction = t;
             mCountDownLatch.countDown();
         }
@@ -1787,8 +1858,13 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
     private void setBufferSize(Transaction transaction) {
         mBlastSurfaceControl.setTransformHint(mTransformHint);
         if (mBlastBufferQueue != null) {
-            mBlastBufferQueue.update(mBlastSurfaceControl, mSurfaceWidth, mSurfaceHeight,
+            if (mUseBlastBufferQueueAidl) {
+                mBlastBufferQueue.aidlUpdate(
+                        mBlastSurfaceControl, mSurfaceWidth, mSurfaceHeight, mFormat);
+            } else {
+                mBlastBufferQueue.update(mBlastSurfaceControl, mSurfaceWidth, mSurfaceHeight,
                         mFormat);
+            }
         }
     }
 
@@ -1889,9 +1965,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      * @param positionTop The top position to set.
      * @param postScaleX The X axis post scale
      * @param postScaleY The Y axis post scale
-     *
-     * @hide
      */
+    @Hide
     protected void onSetSurfacePositionAndScale(@NonNull Transaction transaction,
             @NonNull SurfaceControl surface, int positionLeft, int positionTop,
             float postScaleX, float postScaleY) {
@@ -1900,7 +1975,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
                 0f /*dtdy*/, postScaleY /*dsdy*/);
     }
 
-    /** @hide */
+    @Hide
     public void requestUpdateSurfacePositionAndScale() {
         if (mSurfaceControl == null) {
             return;
@@ -1917,9 +1992,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
 
     /**
      * @return The last render position of the backing surface or an empty rect.
-     *
-     * @hide
      */
+    @Hide
     public @NonNull Rect getSurfaceRenderPosition() {
         return mRTLastReportedPosition;
     }
@@ -1991,27 +2065,30 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
         @Override
         public void positionChanged(long frameNumber, int left, int top, int right, int bottom,
                 int clipLeft, int clipTop, int clipRight, int clipBottom,
-                int nodeWidth, int nodeHeight, boolean shouldDisableClip) {
+                int nodeWidth, int nodeHeight, boolean shouldDisableClip, boolean boundsSwapped) {
             try {
                 if (DEBUG_POSITION) {
                     Log.d(TAG, String.format(
                             "%d updateSurfacePosition RenderWorker, frameNr = %d, "
                                     + "position = [%d, %d, %d, %d] clip = [%d, %d, %d, %d] "
-                                    + "surfaceSize = %dx%d renderNodeSize = %d%d"
-                                    + "shouldDisableClip = %b",
+                                    + "surfaceSize = %dx%d renderNodeSize = %dx%d "
+                                    + "shouldDisableClip = %b boundsSwapped = %b",
                             System.identityHashCode(SurfaceView.this), frameNumber,
                             left, top, right, bottom, clipLeft, clipTop, clipRight, clipBottom,
                             mRtSurfaceWidth, mRtSurfaceHeight,
-                            nodeWidth, nodeHeight, shouldDisableClip));
+                            nodeWidth, nodeHeight, shouldDisableClip, boundsSwapped));
                 }
                 synchronized (mSurfaceControlLock) {
                     if (mSurfaceControl == null) return;
 
                     mRTLastReportedPosition.set(left, top, right, bottom);
-                    final float postScaleX = mRTLastReportedPosition.width()
-                            / (float) mRtSurfaceWidth;
-                    final float postScaleY = mRTLastReportedPosition.height()
-                            / (float) mRtSurfaceHeight;
+                    final boolean isRotated = boundsSwapped
+                            && Flags.rotatedClipWorkaroundSurfaceviews();
+                    float postScaleX = mRTLastReportedPosition.width()
+                            / (float) (isRotated ? mRtSurfaceHeight : mRtSurfaceWidth);
+                    float postScaleY = mRTLastReportedPosition.height()
+                            / (float) (isRotated ? mRtSurfaceWidth : mRtSurfaceHeight);
+
                     onSetSurfacePositionAndScale(mPositionChangedTransaction, mSurfaceControl,
                             mRTLastReportedPosition.left /*positionLeft*/,
                             mRTLastReportedPosition.top /*positionTop*/,
@@ -2032,12 +2109,25 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
                     // out to a size of 100x100, and the SurfaceView is ultimately scaled to
                     // 1000x1000, then we need to scale the crop by just the 2x from surface
                     // domain to SV domain.
-                    final float surfaceToNodeScaleX = (float) mRtSurfaceWidth / (float) nodeWidth;
-                    final float surfaceToNodeScaleY = (float) mRtSurfaceHeight / (float) nodeHeight;
+                    float surfaceToNodeScaleX = (float) mRtSurfaceWidth / (float) nodeWidth;
+                    float surfaceToNodeScaleY = (float) mRtSurfaceHeight / (float) nodeHeight;
+
                     mRTLastSetCrop.set(clipLeft * surfaceToNodeScaleX,
                             clipTop * surfaceToNodeScaleY,
                             clipRight * surfaceToNodeScaleX,
                             clipBottom * surfaceToNodeScaleY);
+
+                    if (isRotated) {
+                        mRTLastSetCrop.set(mRTLastSetCrop.top, mRTLastSetCrop.left,
+                                mRTLastSetCrop.bottom, mRTLastSetCrop.right);
+                        mPositionChangedTransaction.setDestinationFrame(
+                                mBlastSurfaceControl,
+                                new Rect(0, 0, mRtSurfaceHeight, mRtSurfaceWidth));
+                    } else {
+                        mPositionChangedTransaction.setDestinationFrame(
+                                mBlastSurfaceControl,
+                                new Rect(0, 0, mRtSurfaceWidth, mRtSurfaceHeight));
+                    }
 
                     if (DEBUG_POSITION) {
                         Log.d(TAG, String.format("Setting layer crop = [%f, %f, %f, %f] "
@@ -2049,8 +2139,15 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
                         mPositionChangedTransaction.setCrop(mSurfaceControl, mRTLastSetCrop.left,
                                 mRTLastSetCrop.top, mRTLastSetCrop.right, mRTLastSetCrop.bottom);
                     } else {
-                        mPositionChangedTransaction.setCrop(mSurfaceControl, mViewClipBounds.left,
-                                mViewClipBounds.top, mViewClipBounds.right, mViewClipBounds.bottom);
+                        if (isRotated) {
+                            mPositionChangedTransaction.setCrop(mSurfaceControl,
+                                    mViewClipBounds.top, mViewClipBounds.left,
+                                    mViewClipBounds.bottom, mViewClipBounds.right);
+                        } else {
+                            mPositionChangedTransaction.setCrop(mSurfaceControl,
+                                    mViewClipBounds.left, mViewClipBounds.top,
+                                    mViewClipBounds.right, mViewClipBounds.bottom);
+                        }
                     }
                     if (mRTLastSetCrop.isEmpty() && !mDisableAutoClip && !shouldDisableClip) {
                         mPositionChangedTransaction.hide(mSurfaceControl);
@@ -2118,8 +2215,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      * dimensions are dimensions are dependent on its current layout.
      *
      * @return true if the surface has dimensions that are fixed in size
-     * @hide
      */
+    @Hide
     @UnsupportedAppUsage(
             maxTargetSdk = Build.VERSION_CODES.TIRAMISU,
             publicAlternatives = "Track {@link SurfaceHolder#setFixedSize} instead")
@@ -2136,8 +2233,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      * and size of the content hasn't updated yet. This color will fill the expanded area when the
      * view becomes larger.
      * @param bgColor An opaque color to fill the background. Alpha component will be ignored.
-     * @hide
      */
+    @Hide
     public void setResizeBackgroundColor(int bgColor) {
         final SurfaceControl.Transaction transaction = new SurfaceControl.Transaction();
         setResizeBackgroundColor(transaction, bgColor);
@@ -2148,14 +2245,26 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
     /**
      * Version of {@link #setResizeBackgroundColor(int)} that allows you to provide
      * {@link SurfaceControl.Transaction}.
-     * @hide
      */
+    @Hide
     public void setResizeBackgroundColor(@NonNull SurfaceControl.Transaction t, int bgColor) {
         if (mBackgroundControl == null) {
             return;
         }
         mBackgroundColor = bgColor;
         updateBackgroundColor(t);
+    }
+
+    /**
+     * Sets whether the background layer should be enabled.
+     */
+    @Hide
+    public void setBackgroundLayerEnabled(@NonNull SurfaceControl.Transaction t, boolean enabled) {
+        if (mEnableBackgroundLayer == enabled) {
+            return;
+        }
+        mEnableBackgroundLayer = enabled;
+        updateBackgroundVisibility(t);
     }
 
     @UnsupportedAppUsage(
@@ -2368,6 +2477,69 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
     }
 
     /**
+     * Get a Surface for use with PixelCopy. Since this Surface may be retrieved from a remote
+     * BLASTBufferQueue, it should only be used immediately after being returned, and should not be
+     * cached or stored.
+     *
+     * @return a new Surface instance to be used for PixelCopy.
+     */
+    @Hide
+    public @NonNull SurfaceForPixelCopy getSurfaceForPixelCopy() {
+        if (mUseBlastBufferQueueAidl && mUseRemoteBlastBufferQueue && mBlastBufferQueue != null) {
+            return new SurfaceForPixelCopy(mBlastBufferQueue.getSurfaceForPixelCopy(), true);
+        }
+        return new SurfaceForPixelCopy(mSurfaceHolder.getSurface(), false);
+    }
+
+    @Hide
+    static class SurfaceForPixelCopy {
+        private final Surface mSurface;
+        private final boolean mIsTemporary;
+
+        SurfaceForPixelCopy(@NonNull Surface surface, boolean isTemporary) {
+            mSurface = surface;
+            mIsTemporary = isTemporary;
+        }
+
+        @NonNull Surface getSurface() {
+            return mSurface;
+        }
+
+        boolean isTemporary() {
+            return mIsTemporary;
+        }
+    }
+
+    /**
+     * Registers a {@link SurfaceControl.OnJankDataListener} to receive jank classification data
+     * about rendered frames.
+     * <p>
+     * Use {@link SurfaceControl.OnJankDataListenerRegistration#removeAfter} to unregister the
+     * listener.
+     * <p>
+     * Note that this is <i>not</i> equivalent to calling
+     * {@link SurfaceControl#registerOnJankListener} on the SurfaceControl returned by
+     * {@link #getSurfaceControl()}, because that SurfaceControl is only intended for reparenting
+     * child SurfaceControls.
+     *
+     * @param executor The executor on which the listener will be invoked.
+     * @param listener The listener to add.
+     * @return The {@link SurfaceControl.OnJankDataListenerRegistration} for the listener.
+     */
+    @NonNull
+    @FlaggedApi(com.android.window.flags.Flags.FLAG_EXTENDED_JANK_API)
+    // Suppressed to match the corresponding AttachedSurfaceControl API
+    @SuppressLint("PairedRegistration")
+    public SurfaceControl.OnJankDataListenerRegistration registerOnJankDataListener(
+            @NonNull @CallbackExecutor Executor executor,
+            @NonNull SurfaceControl.OnJankDataListener listener) {
+        if (mBlastSurfaceControl == null) {
+            return SurfaceControl.OnJankDataListenerRegistration.NONE;
+        }
+        return mBlastSurfaceControl.registerOnJankDataListener(executor, listener);
+    }
+
+    /**
      * A token used for constructing {@link SurfaceControlViewHost}. This token should
      * be passed from the host process to the client process.
      *
@@ -2386,8 +2558,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
     /**
      * Set window stopped to false and update surface visibility when ViewRootImpl surface is
      * created.
-     * @hide
      */
+    @Hide
     @Override
     public void surfaceCreated(SurfaceControl.Transaction t) {
         setWindowStopped(false);
@@ -2396,8 +2568,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
     /**
      * Set window stopped to true and update surface visibility when ViewRootImpl surface is
      * destroyed.
-     * @hide
      */
+    @Hide
     @Override
     public void surfaceDestroyed() {
         setWindowStopped(true);
@@ -2407,8 +2579,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
     /**
      * Called when a valid ViewRootImpl surface is replaced by another valid surface. In this
      * case update relative z to the new parent surface.
-     * @hide
      */
+    @Hide
     @Override
     public void surfaceReplaced(Transaction t) {
         if (mSurfaceControl != null && mBackgroundControl != null) {
@@ -2460,6 +2632,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
             if (lastSc != null) {
                 transaction.reparent(lastSc, null);
                 mSurfacePackage.release();
+                resetTransparencyVerification();
             }
             reparentSurfacePackage(transaction, p);
             applyTransactionOnVriDraw(transaction);
@@ -2510,6 +2683,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
             applyTransactionOnVriDraw(transaction);
 
             mSurfacePackage = null;
+            resetTransparencyVerification();
             invalidate();
         }
     }
@@ -2530,9 +2704,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      *
      * @param enabled {@code true} to enable accessibility hierarchy embedding, {@code false} to
      *                disable.
-     *
-     * @hide
      */
+    @Hide
     public void setAccessibilityHierarchyEmbeddingEnabled(boolean enabled) {
         if (mShouldEmbedAccessibilityHierarchy == enabled) {
             return;
@@ -2549,9 +2722,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      * @return {@code true} if accessibility hierarchy embedding is enabled, {@code false}
      *         otherwise.
      * @see #setAccessibilityHierarchyEmbeddingEnabled(boolean)
-     *
-     * @hide
      */
+    @Hide
     public boolean isAccessibilityHierarchyEmbeddingEnabled() {
         return mShouldEmbedAccessibilityHierarchy;
     }
@@ -2572,9 +2744,8 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
      * <p>If {@link #setSecure(boolean)} has been enabled, will add a property to the
      * {@link android.app.assist.AssistStructure.ViewNode} to indicate that content will not
      * be available for this part of the screen.
-     *
-     * @hide
      */
+    @Hide
     @Override
     protected void onProvideStructure(@NonNull ViewStructure structure,
             @ViewStructureType int viewFor, int flags) {
@@ -2585,7 +2756,7 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
         }
     }
 
-    /** @hide */
+    @Hide
     @Override
     public void onInitializeAccessibilityNodeInfoInternal(AccessibilityNodeInfo info) {
         super.onInitializeAccessibilityNodeInfoInternal(info);
@@ -2705,11 +2876,21 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
         }
     }
 
-    /**
-     * @hide
-     */
+    @Hide
     public void syncNextFrame(Consumer<Transaction> t) {
-        mBlastBufferQueue.syncNextTransaction(t);
+        final android.gui.ITransactionReadyCallback.Stub callback =
+                new android.gui.ITransactionReadyCallback.Stub() {
+                    @Override
+                    public void onTransactionReady(Transaction transaction) {
+                        t.accept(transaction);
+                    }
+                };
+
+        if (mUseBlastBufferQueueAidl) {
+            mBlastBufferQueue.aidlSyncNextTransaction(true /* acquireSingleBuffer */, callback);
+        } else {
+            mBlastBufferQueue.syncNextTransaction(true /* acquireSingleBuffer */, callback);
+        }
     }
 
     /**
@@ -2735,8 +2916,12 @@ public class SurfaceView extends View implements ViewRootImpl.SurfaceChangedCall
                 throw new IllegalStateException("Surface does not exist!");
             }
 
-            long frameNumber = mBlastBufferQueue.getLastAcquiredFrameNum() + 1;
-            mBlastBufferQueue.mergeWithNextTransaction(transaction, frameNumber);
+            if (mUseBlastBufferQueueAidl) {
+                mBlastBufferQueue.aidlMergeWithNextTransaction(transaction);
+            } else {
+                long frameNumber = mBlastBufferQueue.getLastAcquiredFrameNum() + 1;
+                mBlastBufferQueue.mergeWithNextTransaction(transaction, frameNumber);
+            }
         }
     }
 

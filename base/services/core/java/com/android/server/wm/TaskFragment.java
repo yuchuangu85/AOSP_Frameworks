@@ -36,22 +36,22 @@ import static android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
 import static android.content.res.Configuration.ORIENTATION_LANDSCAPE;
 import static android.content.res.Configuration.ORIENTATION_PORTRAIT;
 import static android.content.res.Configuration.ORIENTATION_UNDEFINED;
-import static android.internal.perfetto.protos.Windowmanagerservice.IdentifierProto.HASH_CODE;
-import static android.internal.perfetto.protos.Windowmanagerservice.IdentifierProto.TITLE;
-import static android.internal.perfetto.protos.Windowmanagerservice.IdentifierProto.USER_ID;
-import static android.internal.perfetto.protos.Windowmanagerservice.TaskFragmentProto.ACTIVITY_TYPE;
-import static android.internal.perfetto.protos.Windowmanagerservice.TaskFragmentProto.DISPLAY_ID;
-import static android.internal.perfetto.protos.Windowmanagerservice.TaskFragmentProto.MIN_HEIGHT;
-import static android.internal.perfetto.protos.Windowmanagerservice.TaskFragmentProto.MIN_WIDTH;
-import static android.internal.perfetto.protos.Windowmanagerservice.TaskFragmentProto.WINDOW_CONTAINER;
-import static android.internal.perfetto.protos.Windowmanagerservice.WindowContainerChildProto.TASK_FRAGMENT;
 import static android.os.Process.INVALID_UID;
 import static android.os.Process.SYSTEM_UID;
 import static android.os.UserHandle.USER_NULL;
 import static android.view.Display.INVALID_DISPLAY;
-import static android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND;
 
+import static com.android.internal.protolog.WmProtoLogGroups.WM_DEBUG_RESIZE;
 import static com.android.internal.protolog.WmProtoLogGroups.WM_DEBUG_STATES;
+import static com.android.internal.tracing.winscope.protos.Windowmanagerservice.IdentifierProto.HASH_CODE;
+import static com.android.internal.tracing.winscope.protos.Windowmanagerservice.IdentifierProto.TITLE;
+import static com.android.internal.tracing.winscope.protos.Windowmanagerservice.IdentifierProto.USER_ID;
+import static com.android.internal.tracing.winscope.protos.Windowmanagerservice.TaskFragmentProto.ACTIVITY_TYPE;
+import static com.android.internal.tracing.winscope.protos.Windowmanagerservice.TaskFragmentProto.DISPLAY_ID;
+import static com.android.internal.tracing.winscope.protos.Windowmanagerservice.TaskFragmentProto.MIN_HEIGHT;
+import static com.android.internal.tracing.winscope.protos.Windowmanagerservice.TaskFragmentProto.MIN_WIDTH;
+import static com.android.internal.tracing.winscope.protos.Windowmanagerservice.TaskFragmentProto.WINDOW_CONTAINER;
+import static com.android.internal.tracing.winscope.protos.Windowmanagerservice.WindowContainerChildProto.TASK_FRAGMENT;
 import static com.android.server.wm.ActivityRecord.State.PAUSED;
 import static com.android.server.wm.ActivityRecord.State.PAUSING;
 import static com.android.server.wm.ActivityRecord.State.RESUMED;
@@ -88,6 +88,7 @@ import android.graphics.Point;
 import android.graphics.Rect;
 import android.os.IBinder;
 import android.os.UserHandle;
+import android.tracing.changelogging.TrackedType;
 import android.util.ArraySet;
 import android.util.DebugUtils;
 import android.util.DisplayMetrics;
@@ -103,7 +104,6 @@ import android.window.TaskFragmentOrganizerToken;
 
 import com.android.internal.annotations.VisibleForTesting;
 import com.android.internal.protolog.ProtoLog;
-import com.android.internal.util.ToBooleanFunction;
 import com.android.server.am.HostingRecord;
 import com.android.server.pm.pkg.AndroidPackage;
 import com.android.window.flags.Flags;
@@ -120,6 +120,7 @@ import java.util.function.Predicate;
  * A basic container that can be used to contain activities or other {@link TaskFragment}, which
  * also able to manage the activity lifecycle and updates the visibilities of the activities in it.
  */
+@TrackedType(entryPointProto = TASK_FRAGMENT, parentProto = WINDOW_CONTAINER)
 class TaskFragment extends WindowContainer<WindowContainer> {
     @IntDef(prefix = {"TASK_FRAGMENT_VISIBILITY"}, value = {
             TASK_FRAGMENT_VISIBILITY_VISIBLE,
@@ -252,9 +253,6 @@ class TaskFragment extends WindowContainer<WindowContainer> {
 
     @EmbeddedDimArea
     private int mEmbeddedDimArea = EMBEDDED_DIM_AREA_TASK_FRAGMENT;
-
-    /** This task fragment will be removed when the cleanup of its children are done. */
-    private boolean mIsRemovalRequested;
 
     /**
      * The TaskFragments that are adjacent to each other, including this TaskFragment.
@@ -722,13 +720,25 @@ class TaskFragment extends WindowContainer<WindowContainer> {
         final ActivityRecord prevR = mResumedActivity;
         mResumedActivity = r;
         final ActivityRecord topResumed = mTaskSupervisor.updateTopResumedActivityIfNeeded(reason);
+
+        // Explicitly updates the last resumed Activity if the resumed activity is newly started,
+        // and adjacent to the top-resumed embedded activity, so that it update the focus correctly
         if (mResumedActivity != null && topResumed != null && topResumed.isEmbedded()
-                && topResumed.getTaskFragment().isAdjacentTo(this)
-                && topResumed.getTaskFragment().isPinned()) {
-            // Explicitly updates the last resumed Activity if the resumed activity is
-            // adjacent to the top-resumed embedded activity and the top-resumed TaskFragment is
-            // pinned.
-            mAtmService.setLastResumedActivityUncheckLocked(mResumedActivity, reason);
+                && topResumed.getTaskFragment().isAdjacentTo(this)) {
+            boolean updateLastResumedActivity = false;
+            if (Flags.updateFocusedAppInAe()) {
+                final Transition transition = mTransitionController.getCollectingTransition();
+                if (transition != null) {
+                    final Transition.ChangeInfo info = transition.mChanges.get(mResumedActivity);
+                    updateLastResumedActivity = info != null && info.mExistenceChanged;
+                }
+            } else {
+                // Updates if the top resumed activity is pinned.
+                updateLastResumedActivity = topResumed.getTaskFragment().isPinned();
+            }
+            if (updateLastResumedActivity) {
+                mAtmService.setLastResumedActivityUncheckLocked(mResumedActivity, reason);
+            }
         }
         if (r == null && prevR.mDisplayContent != null
                 && prevR.mDisplayContent.getFocusedRootTask() == null) {
@@ -786,6 +796,18 @@ class TaskFragment extends WindowContainer<WindowContainer> {
     @Nullable
     TaskDisplayArea getDisplayArea() {
         return (TaskDisplayArea) super.getDisplayArea();
+    }
+
+    @Override
+    void onResize() {
+        ProtoLog.v(WM_DEBUG_RESIZE, "onResize to %s on %s", getBounds(), this);
+        super.onResize();
+    }
+
+    @Override
+    void onMovedByResize() {
+        ProtoLog.v(WM_DEBUG_RESIZE, "onMovedByResize to %s on %s", getBounds(), this);
+        super.onMovedByResize();
     }
 
     @Override
@@ -1393,7 +1415,11 @@ class TaskFragment extends WindowContainer<WindowContainer> {
             // activity can be resumed, but it might not be the focused app.
             // Set focused app when top activity is resumed. However, we shouldn't do it for a
             // same task because it can break focused state. (e.g. activity embedding)
-            if (taskDisplayArea.inMultiWindowMode() && taskDisplayArea.mDisplayContent != null) {
+            // Do not set focused app if the activity is transient.
+            if (taskDisplayArea.inMultiWindowMode()
+                    && taskDisplayArea.mDisplayContent != null
+                    && !(Flags.showHomeBehindDesktop()
+                            && mTransitionController.isTransientCollect(next))) {
                 final ActivityRecord focusedApp = taskDisplayArea.mDisplayContent.mFocusedApp;
                 if (focusedApp == null || (focusedApp.getTask() != next.getTask()
                         && (!com.android.window.flags.Flags.fixMultiWindowTaskFocusChange()
@@ -1430,14 +1456,7 @@ class TaskFragment extends WindowContainer<WindowContainer> {
 
         mTaskSupervisor.setLaunchSource(next.getUid());
 
-        ActivityRecord lastResumed = null;
         final Task lastFocusedRootTask = taskDisplayArea.getLastFocusedRootTask();
-        if (lastFocusedRootTask != null && lastFocusedRootTask != getRootTaskFragment().asTask()) {
-            // So, why aren't we using prev here??? See the param comment on the method. prev
-            // doesn't represent the last resumed activity. However, the last focus stack does if
-            // it isn't null.
-            lastResumed = lastFocusedRootTask.getTopResumedActivity();
-        }
 
         boolean pausing = !skipPause && taskDisplayArea.pauseBackTasks(next);
         if (mResumedActivity != null) {
@@ -1464,9 +1483,6 @@ class TaskFragment extends WindowContainer<WindowContainer> {
                 mAtmService.startProcessAsync(next, false /* knownToBeDead */, isTop,
                         isTop ? HostingRecord.HOSTING_TYPE_NEXT_TOP_ACTIVITY
                                 : HostingRecord.HOSTING_TYPE_NEXT_ACTIVITY);
-            }
-            if (lastResumed != null) {
-                lastResumed.setWillCloseOrEnterPip(true);
             }
             return true;
         } else if (mResumedActivity == next && next.isState(RESUMED)
@@ -1893,6 +1909,12 @@ class TaskFragment extends WindowContainer<WindowContainer> {
 
     private boolean shouldAutoPip(@Nullable ActivityRecord resuming, @NonNull ActivityRecord prev,
             boolean userLeaving) {
+        if (mTransitionController.getCollectingTransition() != null
+                && mTransitionController.getCollectingTransition().getPipActivity() != null) {
+            // If there is a collecting transition with a cached PiP candidate already, then
+            // do not allow any other activities to auto-pip at the moment.
+            return false;
+        }
         // We do not want to trigger auto-PiP upon launch of a translucent activity.
         final boolean prevIsGettingOccluded = (resuming != null)
                 ? resuming.occludesParent()
@@ -1946,7 +1968,6 @@ class TaskFragment extends WindowContainer<WindowContainer> {
         ProtoLog.v(WM_DEBUG_STATES, "Complete pause: %s", prev);
 
         if (prev != null) {
-            prev.setWillCloseOrEnterPip(false);
             prev.supportsEnterPipOnTaskSwitch = false;
             final boolean wasStopping = prev.isState(STOPPING);
             prev.setState(PAUSED, "completePausedLocked");
@@ -2162,6 +2183,11 @@ class TaskFragment extends WindowContainer<WindowContainer> {
         super.onChildPositionChanged(child);
 
         sendTaskFragmentInfoChanged();
+
+        final ActivityRecord activity = child.asActivityRecord();
+        if (activity != null && !mChildren.contains(child)) {
+            sendActivityRemovedFromTaskFragment(activity);
+        }
     }
 
     void executeAppTransition(ActivityOptions options) {
@@ -2466,17 +2492,11 @@ class TaskFragment extends WindowContainer<WindowContainer> {
                 // For floating tasks and app bubbles, calculate the smallest width from the bounds
                 // of the task, because they should not be affected by insets.
                 boolean shouldUseTaskBounds = WindowConfiguration.isFloating(windowingMode);
-                if (com.android.wm.shell.Flags.enableCreateAnyBubble()) {
-                    final Task task = getTask();
-                    if (task != null) {
-                        if (com.android.window.flags.Flags.enableBubbleRootTask()) {
-                            final Task rootTask = task.getRootTask();
-                            if (rootTask != null) {
-                                shouldUseTaskBounds |= rootTask.shouldIgnoreInsets();
-                            }
-                        } else {
-                            shouldUseTaskBounds |= task.mLaunchNextToBubble;
-                        }
+                final Task task = getTask();
+                if (task != null) {
+                    final Task rootTask = task.getRootTask();
+                    if (rootTask != null) {
+                        shouldUseTaskBounds |= rootTask.shouldIgnoreInsets();
                     }
                 }
                 if (shouldUseTaskBounds && !inPipTransition) {
@@ -2614,14 +2634,9 @@ class TaskFragment extends WindowContainer<WindowContainer> {
         if (mDelayOrganizedTaskFragmentSurfaceUpdate || mTaskFragmentOrganizer == null) {
             return;
         }
-        if (mTransitionController.isShellTransitionsEnabled()
-                && !mTransitionController.isCollecting(this)) {
+        if (!mTransitionController.isCollecting(this)) {
             // TaskFragmentOrganizer doesn't have access to the surface for security reasons, so
             // update the surface here if it is not collected by Shell transition.
-            updateOrganizedTaskFragmentSurfaceUnchecked();
-        } else if (!mTransitionController.isShellTransitionsEnabled() && !isAnimating()) {
-            // Update the surface here instead of in the organizer so that we can make sure
-            // it can be synced with the surface freezer for legacy app transition.
             updateOrganizedTaskFragmentSurfaceUnchecked();
         }
     }
@@ -2759,17 +2774,11 @@ class TaskFragment extends WindowContainer<WindowContainer> {
             return false;
         }
 
-        if (mTransitionController.isShellTransitionsEnabled()) {
-            // For Shell transition, the change will be collected anyway, so only take snapshot when
-            // the bounds are resized.
-            final Rect endBounds = getConfiguration().windowConfiguration.getBounds();
-            return endBounds.width() != absStartBounds.width()
-                    || endBounds.height() != absStartBounds.height();
-        } else {
-            // For legacy transition, we need to trigger a change transition as long as the bounds
-            // is changed, even if it is not resized.
-            return !relStartBounds.equals(mRelativeEmbeddedBounds);
-        }
+        // For Shell transition, the change will be collected anyway, so only take snapshot when
+        // the bounds are resized.
+        final Rect endBounds = getConfiguration().windowConfiguration.getBounds();
+        return endBounds.width() != absStartBounds.width()
+                || endBounds.height() != absStartBounds.height();
     }
 
     @Override
@@ -2802,11 +2811,17 @@ class TaskFragment extends WindowContainer<WindowContainer> {
         }
     }
 
-    void sendTaskFragmentParentInfoChanged() {
-        final Task parentTask = getParent().asTask();
-        if (mTaskFragmentOrganizer != null && parentTask != null) {
+    void sendTaskFragmentParentInfoChanged(@NonNull Task parentTask) {
+        if (mTaskFragmentOrganizer != null) {
             mTaskFragmentOrganizerController
                     .onTaskFragmentParentInfoChanged(mTaskFragmentOrganizer, parentTask);
+        }
+    }
+
+    void sendTaskInvisibleRequested(@NonNull Task parentTask) {
+        if (mTaskFragmentOrganizer != null) {
+            mTaskFragmentOrganizerController
+                    .onTaskInvisibleRequested(mTaskFragmentOrganizer, parentTask);
         }
     }
 
@@ -2819,6 +2834,14 @@ class TaskFragment extends WindowContainer<WindowContainer> {
     private void sendTaskFragmentVanished() {
         if (mTaskFragmentOrganizer != null) {
             mTaskFragmentOrganizerController.onTaskFragmentVanished(mTaskFragmentOrganizer, this);
+        }
+    }
+
+    @VisibleForTesting
+    void sendActivityRemovedFromTaskFragment(@NonNull ActivityRecord r) {
+        if (mTaskFragmentOrganizer != null) {
+            mTaskFragmentOrganizerController.onActivityRemovedFromTaskFragment(
+                    mTaskFragmentOrganizer, this, r);
         }
     }
 
@@ -2945,7 +2968,7 @@ class TaskFragment extends WindowContainer<WindowContainer> {
         }
         // We don't want to start the transition if the organized TaskFragment is empty, unless
         // it is requested to be removed or the mAllowTransitionWhenEmpty flag is true.
-        if (getTopNonFinishingActivity() != null || mIsRemovalRequested
+        if (getTopNonFinishingActivity() != null || isRemovalRequested()
                 || mAllowTransitionWhenEmpty) {
             return true;
         }
@@ -2992,9 +3015,6 @@ class TaskFragment extends WindowContainer<WindowContainer> {
     }
 
     int getMinWidth() {
-        if (!Flags.runtimeDensityResolutionForWindowLayoutBugfix()) {
-            return mMinWidth;
-        }
         return getDisplayContent() == null
                 ? INVALID_MIN_SIZE
                 : TypedValue.complexToDimensionPixelSize(
@@ -3004,9 +3024,6 @@ class TaskFragment extends WindowContainer<WindowContainer> {
     }
 
     int getMinHeight() {
-        if (!Flags.runtimeDensityResolutionForWindowLayoutBugfix()) {
-            return mMinHeight;
-        }
         return getDisplayContent() == null
                 ? INVALID_MIN_SIZE
                 : TypedValue.complexToDimensionPixelSize(
@@ -3024,7 +3041,7 @@ class TaskFragment extends WindowContainer<WindowContainer> {
     }
 
     boolean shouldRemoveSelfOnLastChildRemoval() {
-        if (!mCreatedByOrganizer || mIsRemovalRequested) {
+        if (!mCreatedByOrganizer || isRemovalRequested()) {
             return true;
         }
         // The TaskFragmentOrganizer may be killed while the embedded TaskFragments remains in WM
@@ -3033,11 +3050,24 @@ class TaskFragment extends WindowContainer<WindowContainer> {
         return mIsEmbedded && mTaskFragmentOrganizer == null;
     }
 
-    /**
-     * Returns whether this TaskFragment is going to be removed.
-     */
-    boolean isRemovalRequested() {
-        return mIsRemovalRequested;
+    @Override
+    void onChildRemovalRequestedChanged(@Nullable WindowContainer child) {
+        if (!com.android.window.flags.Flags.transitInvisibleExistenceChangeV2()) {
+            return;
+        }
+        boolean childRemovalRequested = child == null || child.isRemovalRequested();
+        if (childRemovalRequested
+                && !isRemovalRequested()
+                && shouldRemoveSelfOnLastChildRemoval()) {
+            boolean newRemovalRequested = true;
+            for (int i = mChildren.size() - 1; i >= 0; --i) {
+                if (!mChildren.get(i).isRemovalRequested()) {
+                    newRemovalRequested = false;
+                    break;
+                }
+            }
+            setRemovalRequested(newRemovalRequested);
+        }
     }
 
     @Override
@@ -3069,7 +3099,7 @@ class TaskFragment extends WindowContainer<WindowContainer> {
             removeImmediately(reason);
             return;
         }
-        mIsRemovalRequested = true;
+        setRemovalRequested(true);
         // The task order may be changed by finishIfPossible() for adjusting focus if there are
         // nested tasks, so add all activities into a list to avoid missed removals.
         final ArrayList<ActivityRecord> removingActivities = new ArrayList<>();
@@ -3125,7 +3155,10 @@ class TaskFragment extends WindowContainer<WindowContainer> {
         if (asTask() == null) {
             EventLogTags.writeWmTfRemoved(System.identityHashCode(this), getTaskId());
         }
-        mIsRemovalRequested = false;
+        if (!com.android.window.flags.Flags.transitInvisibleExistenceChangeV2()) {
+            // skip removal request reset on actual removal
+            setRemovalRequested(false);
+        }
         removeFromAdjacentTaskFragments();
         cleanUpEmbeddedTaskFragment();
         final boolean shouldExecuteAppTransition =
@@ -3180,20 +3213,19 @@ class TaskFragment extends WindowContainer<WindowContainer> {
             return false;
         }
 
-        final ToBooleanFunction<WindowState> getDimBehindWindow =
-                (w) -> (w.mAttrs.flags & FLAG_DIM_BEHIND) != 0 && w.mActivityRecord != null
-                        && w.mActivityRecord.isEmbedded() && (w.mActivityRecord.isVisibleRequested()
-                        || w.mActivityRecord.isVisible());
-        final boolean adjacentHasDimmingWindow = forOtherAdjacentTaskFragments(tf -> {
-            return tf.forAllWindows(getDimBehindWindow, true);
-        });
-        if (adjacentHasDimmingWindow) {
+        final boolean adjacentHasVisibleDimmingWindow = forOtherAdjacentTaskFragments(
+                TaskFragment::hasVisibleDimmingWindow);
+        if (adjacentHasVisibleDimmingWindow) {
             // early return if the adjacent Tf has a dimming window.
             return false;
         }
 
         // boost if there's an Activity window that has FLAG_DIM_BEHIND flag.
-        return forAllWindows(getDimBehindWindow, true);
+        return hasVisibleDimmingWindow();
+    }
+
+    boolean hasVisibleDimmingWindow() {
+        return forAllActivities(ActivityRecord::hasVisibleDimmingWindow, true);
     }
 
     /** Bounds to be used for dimming, as well as touch related tests. */
@@ -3345,8 +3377,8 @@ class TaskFragment extends WindowContainer<WindowContainer> {
         if (isAlwaysOnTop()) {
             pw.println(prefix + "  isAlwaysOnTop");
         }
-        if (mIsRemovalRequested) {
-            pw.println(prefix + "  mIsRemovalRequested=true");
+        if (isRemovalRequested()) {
+            pw.println(prefix + "  isRemovalRequested=true");
         }
         pw.println(prefix + "  fullscreenRequestAllowMode="
                 + DebugUtils.valueToString(FullscreenRequestHandler.class,
